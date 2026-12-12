@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""FormaX Week 1-2 RFC v4.0 CI Gate Runner (Python 3 stdlib only).
+"""FormaX Week 1-3 RFC v4.0 CI Gate Runner (Python 3 stdlib only).
 
-Runs all 6 release gates by default:
+Runs all 7 release gates by default:
   1. Per-Crate & Worker Production LOC Budget
   2. Zero-GPL Dependency Tree Blocker
   3. MCP Tool Token Cost (measure-tool-cost <= 650)
   4. Gemini Schema Compat & Byte-Determinism (--schema-compat gemini)
   5. Workspace Format, Unused Deps, Clippy & Tests (zero warnings)
   6. Week 2 Blender Worker Self-Check & Unit Tests
+  7. Week 3 Visual Regression & Perf Profile (formax-bench --all)
 
 Exits 0 ONLY if all active gates pass.
 """
@@ -27,17 +28,19 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-# Gate 1 hard production LOC caps (RFC v4.0 Week 1-2)
+# Gate 1 hard production LOC caps (RFC v4.0 Week 1-3)
 CRATE_LOC_CAPS: Dict[str, int] = {
     "formax-ir": 850,
     "formax-prim": 350,
     "formax-jolteon": 1050,
     "formax-mcp": 850,
     "formax-ipc": 650,
+    "formax-export": 550,
+    "formax-bench": 600,
 }
 WORKER_PY_REL_PATH = Path("workers") / "blender_worker.py"
 WORKER_PY_LOC_CAP = 650
-WEEK12_RUST_LOC_CAP = 3750
+WEEK13_RUST_LOC_CAP = 4900
 V010_OVERALL_LOC_CAP = 8000
 
 # Gate 3 token budget cap
@@ -288,7 +291,7 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
     """Gate 1: Per-Crate & Worker Production LOC Budget."""
     details: List[str] = []
     failed = False
-    week12_rust_total = 0
+    week13_rust_total = 0
 
     for crate_name, cap in CRATE_LOC_CAPS.items():
         src_dir = workspace_root / "crates" / crate_name / "src"
@@ -299,7 +302,7 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
 
         rs_files = sorted(src_dir.rglob("*.rs"))
         crate_loc = sum(count_rust_prod_loc(p) for p in rs_files)
-        week12_rust_total += crate_loc
+        week13_rust_total += crate_loc
         ok = crate_loc <= cap
         if not ok:
             failed = True
@@ -331,14 +334,14 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
             overall_rust_total += count_rust_prod_loc(rs_file)
     overall_total = overall_rust_total + worker_loc
 
-    if week12_rust_total > WEEK12_RUST_LOC_CAP:
+    if week13_rust_total > WEEK13_RUST_LOC_CAP:
         failed = True
     if overall_total > V010_OVERALL_LOC_CAP:
         failed = True
 
     details.append(
-        f"Week 1-2 Rust total: {week12_rust_total} / {WEEK12_RUST_LOC_CAP} LOC "
-        f"[{'OK' if week12_rust_total <= WEEK12_RUST_LOC_CAP else 'EXCEEDED'}]"
+        f"Week 1-3 Rust total: {week13_rust_total} / {WEEK13_RUST_LOC_CAP} LOC "
+        f"[{'OK' if week13_rust_total <= WEEK13_RUST_LOC_CAP else 'EXCEEDED'}]"
     )
     details.append(
         f"v0.1.0 overall: {overall_total} / {V010_OVERALL_LOC_CAP} LOC "
@@ -347,7 +350,7 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
 
     status = "FAIL" if failed else "PASS"
     summary = (
-        f"Rust={week12_rust_total}/{WEEK12_RUST_LOC_CAP}, "
+        f"Rust={week13_rust_total}/{WEEK13_RUST_LOC_CAP}, "
         f"Worker={worker_loc}/{WORKER_PY_LOC_CAP}, "
         f"Overall={overall_total}/{V010_OVERALL_LOC_CAP}"
     )
@@ -472,6 +475,27 @@ def build_mcp_binary(workspace_root: Path, target_dir: Optional[Path]) -> Tuple[
 
     base_target = target_dir if target_dir is not None else (workspace_root / "target")
     exe_name = "formax-mcp.exe" if os.name == "nt" else "formax-mcp"
+    bin_path = base_target / "debug" / exe_name
+    if not bin_path.is_file():
+        return None, f"Expected binary not found at {bin_path}"
+    return bin_path, ""
+
+
+def build_bench_binary(
+    workspace_root: Path, target_dir: Optional[Path]
+) -> Tuple[Optional[Path], str]:
+    """Build formax-bench binary and return its path."""
+    rc, stdout, stderr = run_cmd(
+        ["cargo", "build", "--quiet", "-p", "formax-bench"], cwd=workspace_root
+    )
+    if rc != 0:
+        return (
+            None,
+            f"cargo build -p formax-bench failed (exit {rc}): {(stderr or stdout).strip()}",
+        )
+
+    base_target = target_dir if target_dir is not None else (workspace_root / "target")
+    exe_name = "formax-bench.exe" if os.name == "nt" else "formax-bench"
     bin_path = base_target / "debug" / exe_name
     if not bin_path.is_file():
         return None, f"Expected binary not found at {bin_path}"
@@ -747,6 +771,125 @@ def gate_6_blender_worker(workspace_root: Path) -> GateResult:
     )
 
 
+def gate_7_visual_regression_and_perf(
+    workspace_root: Path, bench_bin: Path
+) -> GateResult:
+    """Gate 7: Week 3 Visual Regression & Perf Profile (formax-bench --all)."""
+    worker_py = workspace_root / WORKER_PY_REL_PATH
+    cmd = [
+        str(bench_bin),
+        "--all",
+        "--iters",
+        "15",
+        "--worker-script",
+        str(worker_py),
+    ]
+    rc, stdout, stderr = run_cmd(cmd, cwd=workspace_root)
+
+    details: List[str] = []
+    if not stdout.strip():
+        return GateResult(
+            "Gate 7",
+            "Week 3 Visual Regression & Perf Profile",
+            "FAIL",
+            f"formax-bench produced no JSON stdout (exit {rc})",
+            [stderr.strip() or "Empty stdout"],
+        )
+
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return GateResult(
+            "Gate 7",
+            "Week 3 Visual Regression & Perf Profile",
+            "FAIL",
+            f"formax-bench output is not valid JSON (exit {rc}): {exc}",
+            [stdout[:400], stderr.strip()[:400]],
+        )
+
+    overall_pass = payload.get("pass") is True
+    profile = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
+    regression = (
+        payload.get("regression") if isinstance(payload.get("regression"), dict) else {}
+    )
+
+    profile_pass = profile.get("pass") is True
+    passed_profiles = profile.get("passed_profiles")
+    total_profiles = profile.get("total_profiles")
+    profiles_list = (
+        profile.get("profiles") if isinstance(profile.get("profiles"), list) else []
+    )
+
+    regression_pass = regression.get("pass") is True
+    passed_scenes = regression.get("passed_scenes")
+    total_scenes = regression.get("total_scenes")
+    scenes_list = (
+        regression.get("scenes") if isinstance(regression.get("scenes"), list) else []
+    )
+
+    scenes_count_ok = (
+        isinstance(passed_scenes, int)
+        and isinstance(total_scenes, int)
+        and passed_scenes == total_scenes
+        and total_scenes >= 5
+    )
+
+    details.append(
+        f"Regression: {passed_scenes}/{total_scenes} scenes "
+        f"[{'PASS' if (regression_pass and scenes_count_ok) else 'FAIL'}]"
+    )
+    for scene in scenes_list:
+        if not isinstance(scene, dict):
+            continue
+        s_name = scene.get("name", "?")
+        s_status = scene.get("oracle_status", "?")
+        s_hash = scene.get("fnv1a_64", "?")
+        s_mark = "PASS" if scene.get("pass") is True else "FAIL"
+        details.append(
+            f"  scene {s_name}: oracle={s_status}, fnv1a={s_hash} [{s_mark}]"
+        )
+
+    details.append(
+        f"Profile: {passed_profiles}/{total_profiles} benchmarks "
+        f"(iters={profile.get('iters', '?')}) "
+        f"[{'PASS' if profile_pass else 'FAIL'}]"
+    )
+    for item in profiles_list:
+        if not isinstance(item, dict):
+            continue
+        p_name = item.get("name", "?")
+        p50 = item.get("p50_us", "?")
+        p95 = item.get("p95_us", "?")
+        budget = item.get("budget_p95_us", "?")
+        p_mark = "PASS" if item.get("pass") is True else "FAIL"
+        details.append(
+            f"  bench {p_name}: p50={p50}us, p95={p95}us / budget={budget}us [{p_mark}]"
+        )
+
+    if rc != 0 and stderr.strip():
+        details.append(f"stderr: {stderr.strip()[:400]}")
+
+    passed = (
+        (rc == 0)
+        and overall_pass
+        and regression_pass
+        and scenes_count_ok
+        and profile_pass
+    )
+    status = "PASS" if passed else "FAIL"
+    summary = (
+        f"exit={rc}, regression={passed_scenes}/{total_scenes}, "
+        f"profile={passed_profiles}/{total_profiles}"
+    )
+    return GateResult(
+        "Gate 7",
+        "Week 3 Visual Regression & Perf Profile",
+        status,
+        summary,
+        details,
+    )
+
+
 def print_report(results: List[GateResult]) -> None:
     """Print a clean ASCII pass/fail summary table and per-gate details."""
     col_id = max(len(r.gate_id) for r in results)
@@ -760,7 +903,7 @@ def print_report(results: List[GateResult]) -> None:
     )
     sep = "-" * len(header)
 
-    print("\nFormaX Week 1-2 RFC v4.0 CI Gate Report")
+    print("\nFormaX Week 1-3 RFC v4.0 CI Gate Report")
     print(sep)
     print(header)
     print(sep)
@@ -781,12 +924,17 @@ def print_report(results: List[GateResult]) -> None:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run FormaX Week 1-2 RFC v4.0 CI gates (Gates 1-6)."
+        description="Run FormaX Week 1-3 RFC v4.0 CI gates (Gates 1-7)."
     )
     parser.add_argument(
         "--skip-mcp-bin",
         action="store_true",
         help="Skip Gates 3 and 4 that build/run the formax-mcp binary.",
+    )
+    parser.add_argument(
+        "--skip-bench-bin",
+        action="store_true",
+        help="Skip Gate 7 that builds/runs the formax-bench binary.",
     )
     parser.add_argument(
         "--workspace-root",
@@ -860,6 +1008,32 @@ def main(argv: List[str]) -> int:
 
     # Gate 6: Week 2 Blender Worker Self-Check & Unit Tests
     results.append(gate_6_blender_worker(workspace_root))
+
+    # Gate 7: Week 3 Visual Regression & Perf Profile
+    if args.skip_bench_bin:
+        results.append(
+            GateResult(
+                "Gate 7",
+                "Week 3 Visual Regression & Perf Profile",
+                "SKIP",
+                "Skipped via --skip-bench-bin",
+                ["Skipped by CLI flag."],
+            )
+        )
+    else:
+        bench_bin, bench_build_err = build_bench_binary(workspace_root, target_dir)
+        if bench_bin is None:
+            results.append(
+                GateResult(
+                    "Gate 7",
+                    "Week 3 Visual Regression & Perf Profile",
+                    "FAIL",
+                    "Failed to build formax-bench",
+                    [bench_build_err],
+                )
+            )
+        else:
+            results.append(gate_7_visual_regression_and_perf(workspace_root, bench_bin))
 
     print_report(results)
 

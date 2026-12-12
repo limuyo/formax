@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""FormaX Week 1 RFC v4.0 CI Gate Runner (Python 3 stdlib only).
+
+Runs all 5 Week 1 release gates by default:
+  1. Per-Crate Production LOC Budget
+  2. Zero-GPL Dependency Tree Blocker
+  3. MCP Tool Token Cost (measure-tool-cost <= 650)
+  4. Gemini Schema Compat & Byte-Determinism (--schema-compat gemini)
+  5. Workspace Tests (cargo test --workspace)
+
+Exits 0 ONLY if all active gates pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+# Gate 1 hard production LOC caps (RFC v4.0 Week 1)
+CRATE_LOC_CAPS: Dict[str, int] = {
+    "formax-ir": 850,
+    "formax-prim": 350,
+    "formax-jolteon": 1050,
+    "formax-mcp": 750,
+}
+WEEK1_TOTAL_LOC_CAP = 3000
+V010_OVERALL_LOC_CAP = 8000
+
+# Gate 3 token budget cap
+MAX_TOOL_TOKENS = 650
+
+# Gate 2 forbidden license patterns (case-insensitive)
+FORBIDDEN_LICENSE_RE = re.compile(r"(?:^|[^a-z])(a?l?gpl)(?:[^a-z]|$)", re.IGNORECASE)
+
+# Gate 3 regex tokenizer (words + punctuation)
+TOKEN_RE = re.compile(r"\w+|[^\w\s]")
+
+# Gate 1 #[cfg(test)] attribute detector
+CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]")
+
+
+@dataclass
+class GateResult:
+    gate_id: str
+    name: str
+    status: str  # "PASS", "FAIL", "SKIP"
+    summary: str
+    details: List[str]
+
+
+def strip_rust_comments_preserving_lines(source: str) -> List[str]:
+    """Strip Rust // line comments and nested /* ... */ block comments.
+
+    Preserves line count and string/char literals so brace and line counting
+    remain accurate.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    in_string = False
+    raw_hashes: Optional[int] = None
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+            continue
+
+        if raw_hashes is not None:
+            if ch == '"':
+                end_hashes = 0
+                j = i + 1
+                while j < n and source[j] == "#" and end_hashes < raw_hashes:
+                    end_hashes += 1
+                    j += 1
+                if end_hashes == raw_hashes:
+                    out.append(source[i:j])
+                    i = j
+                    raw_hashes = None
+                    continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            out.append(ch)
+            i += 1
+            continue
+
+        # Check raw string start: r"..." or r#"..."# (or br#"..."#)
+        if ch in ("r", "b"):
+            k = i + 1 if ch == "r" else (i + 2 if nxt == "r" else -1)
+            if k != -1 and k < n:
+                h = 0
+                j = k
+                while j < n and source[j] == "#":
+                    h += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    out.append(source[i : j + 1])
+                    i = j + 1
+                    raw_hashes = h
+                    continue
+
+        # Normal string literal
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out).splitlines()
+
+
+def count_braces_outside_literals(line: str) -> Tuple[int, int]:
+    """Count { and } outside of string/char literals on a comment-stripped line."""
+    opens = 0
+    closes = 0
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            # Handle char literals like '{' or '\n' without confusing lifetimes
+            if line[i + 1] == "\\" and i + 3 < n and line[i + 3] == "'":
+                i += 4
+                continue
+            if line[i + 1] != "'" and line[i + 2] == "'":
+                i += 3
+                continue
+        if ch == "{":
+            opens += 1
+        elif ch == "}":
+            closes += 1
+        i += 1
+    return opens, closes
+
+
+def count_rust_prod_loc(file_path: Path) -> int:
+    """Count non-blank, non-comment, non-#[cfg(test)] production LOC in a .rs file."""
+    source = file_path.read_text(encoding="utf-8")
+    lines = strip_rust_comments_preserving_lines(source)
+
+    prod_loc = 0
+    pending_cfg_test = False
+    in_cfg_test_block = False
+    cfg_brace_depth = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if in_cfg_test_block:
+            opens, closes = count_braces_outside_literals(stripped)
+            cfg_brace_depth += opens - closes
+            if cfg_brace_depth <= 0:
+                in_cfg_test_block = False
+                cfg_brace_depth = 0
+            continue
+
+        if pending_cfg_test:
+            opens, closes = count_braces_outside_literals(stripped)
+            if opens > 0:
+                cfg_brace_depth = opens - closes
+                if cfg_brace_depth > 0:
+                    in_cfg_test_block = True
+                pending_cfg_test = False
+            elif ";" in stripped and not stripped.startswith("#["):
+                # e.g. #[cfg(test)] mod tests;
+                pending_cfg_test = False
+            continue
+
+        if CFG_TEST_RE.search(stripped):
+            opens, closes = count_braces_outside_literals(stripped)
+            if opens > 0:
+                cfg_brace_depth = opens - closes
+                if cfg_brace_depth > 0:
+                    in_cfg_test_block = True
+            elif ";" not in stripped:
+                pending_cfg_test = True
+            continue
+
+        prod_loc += 1
+
+    return prod_loc
+
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def run_cmd(
+    cmd: List[str],
+    cwd: Path,
+    timeout: int = 300,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str]:
+    """Run a subprocess command and return (returncode, stdout, stderr)."""
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def gate_1_loc_budget(workspace_root: Path) -> GateResult:
+    """Gate 1: Per-Crate Production LOC Budget."""
+    details: List[str] = []
+    failed = False
+    week1_total = 0
+
+    for crate_name, cap in CRATE_LOC_CAPS.items():
+        src_dir = workspace_root / "crates" / crate_name / "src"
+        if not src_dir.is_dir():
+            failed = True
+            details.append(f"{crate_name}: MISSING src directory ({src_dir})")
+            continue
+
+        rs_files = sorted(src_dir.rglob("*.rs"))
+        crate_loc = sum(count_rust_prod_loc(p) for p in rs_files)
+        week1_total += crate_loc
+        ok = crate_loc <= cap
+        if not ok:
+            failed = True
+        mark = "OK" if ok else "EXCEEDED"
+        details.append(
+            f"{crate_name}: {crate_loc} / {cap} LOC ({len(rs_files)} files) [{mark}]"
+        )
+
+    # Also compute overall workspace crates/*/src LOC for v0.1.0 overall cap
+    overall_total = 0
+    crates_dir = workspace_root / "crates"
+    if crates_dir.is_dir():
+        for rs_file in sorted(crates_dir.glob("*/src/**/*.rs")):
+            overall_total += count_rust_prod_loc(rs_file)
+
+    if week1_total > WEEK1_TOTAL_LOC_CAP:
+        failed = True
+    if overall_total > V010_OVERALL_LOC_CAP:
+        failed = True
+
+    details.append(
+        f"Week 1 total: {week1_total} / {WEEK1_TOTAL_LOC_CAP} LOC "
+        f"[{'OK' if week1_total <= WEEK1_TOTAL_LOC_CAP else 'EXCEEDED'}]"
+    )
+    details.append(
+        f"v0.1.0 overall: {overall_total} / {V010_OVERALL_LOC_CAP} LOC "
+        f"[{'OK' if overall_total <= V010_OVERALL_LOC_CAP else 'EXCEEDED'}]"
+    )
+
+    status = "FAIL" if failed else "PASS"
+    summary = f"Week1={week1_total}/{WEEK1_TOTAL_LOC_CAP}, Overall={overall_total}/{V010_OVERALL_LOC_CAP}"
+    return GateResult("Gate 1", "Per-Crate Production LOC Budget", status, summary, details)
+
+
+def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
+    """Gate 2: Zero-GPL Dependency Tree Blocker.
+
+    Also returns the Cargo target_directory from metadata for downstream gates.
+    """
+    rc, stdout, stderr = run_cmd(
+        ["cargo", "metadata", "--format-version", "1"], cwd=workspace_root
+    )
+    if rc != 0:
+        return (
+            GateResult(
+                "Gate 2",
+                "Zero-GPL Dependency Tree Blocker",
+                "FAIL",
+                f"cargo metadata failed (exit {rc})",
+                [stderr.strip() or stdout.strip()],
+            ),
+            None,
+        )
+
+    meta = json.loads(stdout)
+    target_dir = Path(meta["target_directory"]) if meta.get("target_directory") else None
+
+    packages_by_id = {pkg["id"]: pkg for pkg in meta.get("packages", [])}
+    resolve = meta.get("resolve") or {}
+    nodes = resolve.get("nodes", [])
+    resolved_ids = [node["id"] for node in nodes] if nodes else list(packages_by_id.keys())
+
+    violations: List[str] = []
+    checked = 0
+
+    for pkg_id in resolved_ids:
+        pkg = packages_by_id.get(pkg_id)
+        if pkg is None:
+            continue
+        checked += 1
+        name = pkg.get("name", pkg_id)
+        version = pkg.get("version", "?")
+        lic = (pkg.get("license") or "").strip()
+        lic_file = (pkg.get("license_file") or "").strip()
+
+        if not lic and not lic_file:
+            violations.append(f"{name} {version}: empty/unknown license")
+            continue
+
+        if lic and (lic.lower() == "unknown" or FORBIDDEN_LICENSE_RE.search(lic)):
+            violations.append(f"{name} {version}: forbidden/unknown license '{lic}'")
+            continue
+
+        if lic_file:
+            if FORBIDDEN_LICENSE_RE.search(lic_file):
+                violations.append(
+                    f"{name} {version}: forbidden license_file '{lic_file}'"
+                )
+                continue
+            manifest_path = pkg.get("manifest_path")
+            if manifest_path:
+                full_lic_path = Path(manifest_path).parent / lic_file
+                if full_lic_path.is_file():
+                    try:
+                        lic_text = full_lic_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                    except OSError as exc:
+                        if not lic:
+                            violations.append(
+                                f"{name} {version}: unreadable license_file '{lic_file}' ({exc})"
+                            )
+                        continue
+                    if not lic and not lic_text.strip():
+                        violations.append(
+                            f"{name} {version}: empty license_file '{lic_file}'"
+                        )
+                    elif FORBIDDEN_LICENSE_RE.search(lic_text):
+                        violations.append(
+                            f"{name} {version}: forbidden GPL/LGPL/AGPL text in '{lic_file}'"
+                        )
+                elif not lic:
+                    violations.append(
+                        f"{name} {version}: missing license_file '{lic_file}'"
+                    )
+
+    if violations:
+        return (
+            GateResult(
+                "Gate 2",
+                "Zero-GPL Dependency Tree Blocker",
+                "FAIL",
+                f"{len(violations)} violation(s) across {checked} resolved packages",
+                violations,
+            ),
+            target_dir,
+        )
+
+    return (
+        GateResult(
+            "Gate 2",
+            "Zero-GPL Dependency Tree Blocker",
+            "PASS",
+            f"0 violations across {checked} resolved packages",
+            [f"Checked {checked} resolved packages: all non-GPL and explicitly licensed."],
+        ),
+        target_dir,
+    )
+
+
+def build_mcp_binary(workspace_root: Path, target_dir: Optional[Path]) -> Tuple[Optional[Path], str]:
+    """Build formax-mcp binary and return its path."""
+    rc, stdout, stderr = run_cmd(
+        ["cargo", "build", "--quiet", "-p", "formax-mcp"], cwd=workspace_root
+    )
+    if rc != 0:
+        return None, f"cargo build -p formax-mcp failed (exit {rc}): {(stderr or stdout).strip()}"
+
+    base_target = target_dir if target_dir is not None else (workspace_root / "target")
+    exe_name = "formax-mcp.exe" if os.name == "nt" else "formax-mcp"
+    bin_path = base_target / "debug" / exe_name
+    if not bin_path.is_file():
+        return None, f"Expected binary not found at {bin_path}"
+    return bin_path, ""
+
+
+def gate_3_mcp_token_cost(workspace_root: Path, mcp_bin: Path) -> GateResult:
+    """Gate 3: MCP Tool Token Cost (measure-tool-cost <= 650)."""
+    details: List[str] = []
+    rc, dump_out, dump_err = run_cmd([str(mcp_bin), "--dump-tools"], cwd=workspace_root)
+    if rc != 0:
+        return GateResult(
+            "Gate 3",
+            "MCP Tool Token Cost (<= 650)",
+            "FAIL",
+            f"--dump-tools failed (exit {rc})",
+            [dump_err.strip() or dump_out.strip()],
+        )
+
+    try:
+        json.loads(dump_out)
+    except json.JSONDecodeError as exc:
+        return GateResult(
+            "Gate 3",
+            "MCP Tool Token Cost (<= 650)",
+            "FAIL",
+            f"--dump-tools output is not valid JSON: {exc}",
+            [dump_out[:400]],
+        )
+
+    regex_tokens = len(TOKEN_RE.findall(dump_out))
+    ceil_div4 = math.ceil(len(dump_out) / 4)
+    worst_case = max(regex_tokens, ceil_div4)
+
+    details.append(f"JSON chars: {len(dump_out)}")
+    details.append(f"Regex word/punct tokens: {regex_tokens}")
+    details.append(f"ceil(len(json) / 4): {ceil_div4}")
+    details.append(f"max(both): {worst_case} / {MAX_TOOL_TOKENS}")
+
+    rc_m, m_out, m_err = run_cmd(
+        [str(mcp_bin), "--measure-tool-cost"], cwd=workspace_root
+    )
+    if m_out.strip():
+        details.append(f"--measure-tool-cost: {m_out.strip()}")
+    if rc_m != 0:
+        details.append(f"--measure-tool-cost stderr: {m_err.strip()}")
+
+    passed = (worst_case <= MAX_TOOL_TOKENS) and (rc_m == 0)
+    status = "PASS" if passed else "FAIL"
+    summary = (
+        f"max({regex_tokens}, {ceil_div4})={worst_case} <= {MAX_TOOL_TOKENS}, "
+        f"--measure-tool-cost exit={rc_m}"
+    )
+    return GateResult("Gate 3", "MCP Tool Token Cost (<= 650)", status, summary, details)
+
+
+def gate_4_gemini_compat_and_determinism(
+    workspace_root: Path, mcp_bin: Path
+) -> GateResult:
+    """Gate 4: Gemini Schema Compat & Byte-Determinism."""
+    details: List[str] = []
+
+    rc_c, c_out, c_err = run_cmd(
+        [str(mcp_bin), "--schema-compat", "gemini"], cwd=workspace_root
+    )
+    if c_out.strip():
+        details.append(f"--schema-compat gemini: {c_out.strip()}")
+    if rc_c != 0:
+        details.append(f"--schema-compat gemini stderr: {c_err.strip()}")
+
+    rc1, out1, err1 = run_cmd([str(mcp_bin), "--dump-tools"], cwd=workspace_root)
+    rc2, out2, err2 = run_cmd([str(mcp_bin), "--dump-tools"], cwd=workspace_root)
+
+    if rc1 != 0 or rc2 != 0:
+        return GateResult(
+            "Gate 4",
+            "Gemini Schema Compat & Determinism",
+            "FAIL",
+            f"--dump-tools failed (exit1={rc1}, exit2={rc2})",
+            details + [err1.strip(), err2.strip()],
+        )
+
+    sha1 = hashlib.sha256(out1.encode("utf-8")).hexdigest()
+    sha2 = hashlib.sha256(out2.encode("utf-8")).hexdigest()
+    deterministic = bool(out1.strip()) and (sha1 == sha2)
+
+    details.append(f"Run 1 SHA-256: {sha1}")
+    details.append(f"Run 2 SHA-256: {sha2}")
+    details.append(f"Byte-identical: {deterministic}")
+
+    passed = (rc_c == 0) and deterministic
+    status = "PASS" if passed else "FAIL"
+    summary = f"compat_exit={rc_c}, sha256_match={deterministic} ({sha1[:12]})"
+    return GateResult(
+        "Gate 4", "Gemini Schema Compat & Determinism", status, summary, details
+    )
+
+
+def find_cargo_warning_lines(stdout: str, stderr: str) -> List[str]:
+    """Return any lines from stdout/stderr starting with 'warning:' (ANSI-stripped)."""
+    warnings: List[str] = []
+    for raw_line in (stdout + "\n" + stderr).splitlines():
+        clean = ANSI_ESCAPE_RE.sub("", raw_line).lstrip()
+        if clean.startswith("warning:"):
+            warnings.append(clean)
+    return warnings
+
+
+def gate_5_workspace_tests(workspace_root: Path) -> GateResult:
+    """Gate 5: Workspace Tests (cargo test --workspace with -D warnings)."""
+    env = os.environ.copy()
+    existing_rustflags = env.get("RUSTFLAGS", "").strip()
+    if "-D warnings" not in existing_rustflags:
+        env["RUSTFLAGS"] = f"{existing_rustflags} -D warnings".strip()
+
+    rc, stdout, stderr = run_cmd(
+        ["cargo", "test", "--workspace"], cwd=workspace_root, env=env
+    )
+    warning_lines = find_cargo_warning_lines(stdout, stderr)
+    result_lines = [
+        line.strip()
+        for line in (stdout + "\n" + stderr).splitlines()
+        if "test result:" in line or "error" in line.lower()
+    ]
+
+    if rc == 0 and not warning_lines:
+        return GateResult(
+            "Gate 5",
+            "Workspace Tests",
+            "PASS",
+            "cargo test --workspace passed (0 warnings)",
+            result_lines[-10:] if result_lines else ["All tests passed."],
+        )
+
+    if rc == 0 and warning_lines:
+        return GateResult(
+            "Gate 5",
+            "Workspace Tests",
+            "FAIL",
+            f"cargo test --workspace emitted {len(warning_lines)} warning(s)",
+            warning_lines[:20],
+        )
+
+    tail = (stdout + "\n" + stderr).strip().splitlines()[-20:]
+    details = warning_lines[:10] + tail
+    return GateResult(
+        "Gate 5",
+        "Workspace Tests",
+        "FAIL",
+        f"cargo test --workspace failed (exit {rc})",
+        details[-20:],
+    )
+
+
+def print_report(results: List[GateResult]) -> None:
+    """Print a clean ASCII pass/fail summary table and per-gate details."""
+    col_id = max(len(r.gate_id) for r in results)
+    col_name = max(len(r.name) for r in results)
+    col_status = 6
+    col_summary = max(len(r.summary) for r in results)
+
+    header = (
+        f"{'GATE'.ljust(col_id)} | {'CHECK'.ljust(col_name)} | "
+        f"{'STATUS'.ljust(col_status)} | {'SUMMARY'.ljust(col_summary)}"
+    )
+    sep = "-" * len(header)
+
+    print("\nFormaX Week 1 RFC v4.0 CI Gate Report")
+    print(sep)
+    print(header)
+    print(sep)
+    for r in results:
+        print(
+            f"{r.gate_id.ljust(col_id)} | {r.name.ljust(col_name)} | "
+            f"{r.status.ljust(col_status)} | {r.summary}"
+        )
+    print(sep)
+
+    for r in results:
+        print(f"\n[{r.status}] {r.gate_id}: {r.name}")
+        for line in r.details:
+            if line:
+                print(f"  - {line}")
+    print()
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run FormaX Week 1 RFC v4.0 CI gates."
+    )
+    parser.add_argument(
+        "--skip-mcp-bin",
+        action="store_true",
+        help="Skip Gates 3 and 4 that build/run the formax-mcp binary.",
+    )
+    parser.add_argument(
+        "--workspace-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Path to the FormaX workspace root (default: parent of scripts/).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: List[str]) -> int:
+    args = parse_args(argv)
+    workspace_root = args.workspace_root.resolve()
+
+    results: List[GateResult] = []
+
+    # Gate 1: Per-Crate Production LOC Budget
+    results.append(gate_1_loc_budget(workspace_root))
+
+    # Gate 2: Zero-GPL Dependency Tree Blocker
+    g2, target_dir = gate_2_zero_gpl(workspace_root)
+    results.append(g2)
+
+    # Gates 3 & 4: MCP Binary Gates
+    if args.skip_mcp_bin:
+        results.append(
+            GateResult(
+                "Gate 3",
+                "MCP Tool Token Cost (<= 650)",
+                "SKIP",
+                "Skipped via --skip-mcp-bin",
+                ["Skipped by CLI flag."],
+            )
+        )
+        results.append(
+            GateResult(
+                "Gate 4",
+                "Gemini Schema Compat & Determinism",
+                "SKIP",
+                "Skipped via --skip-mcp-bin",
+                ["Skipped by CLI flag."],
+            )
+        )
+    else:
+        mcp_bin, build_err = build_mcp_binary(workspace_root, target_dir)
+        if mcp_bin is None:
+            results.append(
+                GateResult(
+                    "Gate 3",
+                    "MCP Tool Token Cost (<= 650)",
+                    "FAIL",
+                    "Failed to build formax-mcp",
+                    [build_err],
+                )
+            )
+            results.append(
+                GateResult(
+                    "Gate 4",
+                    "Gemini Schema Compat & Determinism",
+                    "FAIL",
+                    "Failed to build formax-mcp",
+                    [build_err],
+                )
+            )
+        else:
+            results.append(gate_3_mcp_token_cost(workspace_root, mcp_bin))
+            results.append(gate_4_gemini_compat_and_determinism(workspace_root, mcp_bin))
+
+    # Gate 5: Workspace Tests
+    results.append(gate_5_workspace_tests(workspace_root))
+
+    print_report(results)
+
+    any_failed = any(r.status == "FAIL" for r in results)
+    return 1 if any_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

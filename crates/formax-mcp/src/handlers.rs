@@ -1,5 +1,6 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use formax_export::{export_to_file, ExportFormat, NamedMesh};
 use formax_ipc::BlenderTier2Executor;
 use formax_ir::{
     scene_inspect_json, ApplyRequest, EvaluatedGeometry, G0Violation, InspectRequest,
@@ -391,33 +392,50 @@ struct ExportArgs {
     output_path: String,
 }
 
-fn write_scene_glb(store: &SceneStore, out_path: &Path) -> Result<(usize, usize, usize), String> {
-    let mut combined = MeshData {
-        positions: vec![],
-        normals: vec![],
-        indices: vec![],
-    };
-    let (mut count, mut omitted) = (0usize, 0usize);
+fn eval_scene_meshes(store: &SceneStore) -> Result<(Vec<NamedMesh>, usize), String> {
+    let (mut meshes, mut omitted) = (Vec::new(), 0usize);
     for obj in store.state().objects.values() {
         let Some(pipe) = obj.pipe.as_deref() else {
             omitted += 1;
             continue;
         };
         let mesh = eval_pipe(pipe).map_err(|e| format!("handle '{}': {e}", obj.handle))?;
+        meshes.push(NamedMesh {
+            handle: obj.handle.clone(),
+            mesh,
+        });
+    }
+    Ok((meshes, omitted))
+}
+
+fn write_glb_meshes(
+    meshes: &[NamedMesh],
+    out_path: &Path,
+) -> Result<(usize, usize, usize, usize), String> {
+    let mut combined = MeshData {
+        positions: vec![],
+        normals: vec![],
+        indices: vec![],
+    };
+    for named in meshes {
         let base = combined.positions.len() as u32;
-        combined.positions.extend_from_slice(&mesh.positions);
-        combined.normals.extend_from_slice(&mesh.normals);
+        combined.positions.extend_from_slice(&named.mesh.positions);
+        combined.normals.extend_from_slice(&named.mesh.normals);
         combined
             .indices
-            .extend(mesh.indices.iter().map(|i| i + base));
-        count += 1;
+            .extend(named.mesh.indices.iter().map(|i| i + base));
     }
     let glb = combined.to_glb_bytes();
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(out_path, &glb).map_err(|e| e.to_string())?;
-    Ok((glb.len(), count, omitted))
+    Ok((
+        glb.len(),
+        meshes.len(),
+        combined.positions.len(),
+        combined.indices.len() / 3,
+    ))
 }
 
 pub fn handle_export(store: &SceneStore, args: Value) -> CallToolResult {
@@ -433,20 +451,11 @@ pub fn handle_export_with_tier2(
         Ok(r) => r,
         Err(e) => return export_fail("unknown", "", e),
     };
-    let fmt = req.format.as_deref().unwrap_or("glb");
-    let is_blend = fmt.eq_ignore_ascii_case("blend");
-    if !is_blend && !fmt.eq_ignore_ascii_case("glb") {
-        return export_fail(
-            fmt,
-            &req.output_path,
-            format!("unsupported export format '{fmt}'"),
-        );
-    }
-    let fmt_name = if is_blend { "blend" } else { "glb" };
-    if req.output_path.trim().is_empty() {
-        return export_fail(fmt_name, "", "output_path is required");
-    }
-    if is_blend {
+    let fmt = req.format.as_deref().unwrap_or("glb").trim();
+    if fmt.eq_ignore_ascii_case("blend") {
+        if req.output_path.trim().is_empty() {
+            return export_fail("blend", "", "output_path is required");
+        }
         return match tier2.export_blend(Path::new(&req.output_path)) {
             Ok(bytes_written) => CallToolResult::text_ok(
                 json!({
@@ -458,22 +467,52 @@ pub fn handle_export_with_tier2(
             Err(e) => export_fail("blend", &req.output_path, e),
         };
     }
-    let (bytes_written, mesh_count, omitted_count) =
-        match write_scene_glb(store, Path::new(&req.output_path)) {
+    let mesh_fmt = if fmt.eq_ignore_ascii_case("glb") {
+        None
+    } else if let Some(ef) = ExportFormat::parse(fmt) {
+        Some(ef)
+    } else {
+        return export_fail(
+            fmt,
+            &req.output_path,
+            format!("unsupported export format '{fmt}'"),
+        );
+    };
+    let fmt_name = mesh_fmt.map_or("glb", ExportFormat::as_str);
+    if req.output_path.trim().is_empty() {
+        return export_fail(fmt_name, "", "output_path is required");
+    }
+    let (meshes, omitted_count) = match eval_scene_meshes(store) {
+        Ok(v) => v,
+        Err(e) => return export_fail(fmt_name, &req.output_path, e),
+    };
+    let out_path = Path::new(&req.output_path);
+    let (bytes_written, mesh_count, vertex_count, triangle_count) = match mesh_fmt {
+        Some(ef) => match export_to_file(&meshes, ef, out_path) {
+            Ok(s) => (
+                s.bytes_written,
+                s.object_count,
+                s.vertex_count,
+                s.triangle_count,
+            ),
+            Err(e) => return export_fail(fmt_name, &req.output_path, e.to_string()),
+        },
+        None => match write_glb_meshes(&meshes, out_path) {
             Ok(v) => v,
-            Err(e) => return export_fail("glb", &req.output_path, e),
-        };
+            Err(e) => return export_fail(fmt_name, &req.output_path, e),
+        },
+    };
     let mut reasons: BTreeSet<String> = collect_tier2_features(store)
         .into_iter()
         .filter_map(|f| {
             TIER2_UNSUPPORTED_FEATURES
                 .iter()
                 .find(|t| t.eq_ignore_ascii_case(f.trim()))
-                .map(|c| format!("{c}_flattened_for_glb_export"))
+                .map(|c| format!("{c}_flattened_for_{fmt_name}_export"))
         })
         .collect();
     if omitted_count > 0 {
-        reasons.insert("tier2_bpy_geometry_omitted_in_glb".into());
+        reasons.insert(format!("tier2_bpy_geometry_omitted_in_{fmt_name}"));
     }
     let degraded_reasons: Vec<String> = reasons.into_iter().collect();
     let is_degraded = !degraded_reasons.is_empty();
@@ -483,9 +522,10 @@ pub fn handle_export_with_tier2(
         ("pass", 0)
     };
     let payload = json!({
-        "status": status, "exit_code": exit_code, "format": "glb",
+        "status": status, "exit_code": exit_code, "format": fmt_name,
         "output_path": req.output_path, "bytes_written": bytes_written,
-        "mesh_count": mesh_count, "degraded_reasons": degraded_reasons,
+        "mesh_count": mesh_count, "vertex_count": vertex_count,
+        "triangle_count": triangle_count, "degraded_reasons": degraded_reasons,
     });
     CallToolResult::text(payload.to_string(), is_degraded)
 }

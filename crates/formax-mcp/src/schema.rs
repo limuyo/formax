@@ -13,13 +13,13 @@ pub const IR_GUIDE_MD: &str = "\
 - **Pipe DSL**: `box(w,d,h)`, `cube(s)`, `cyl(r,h,seg)`, `sphere(r,seg)`, `cone(r,h,seg)`, `plane(w,d)` | `bevel(amt)`, `translate(x,y,z)`, `scale(s|x,y,z)`, `rotate(rx,ry,rz)`.\n\
 - **manifest.json**: `schema_version`, `material_cap` (default 60), `lavapipe_safe`, `collections` (`single_primary`), `states`, `regression_anchors`.\n\
 - **NodeWrangler Socket Aliases**: `MixShader`/`ShaderNodeMixShader` (`Fac`->0, `Shader_1`->1, `Shader_2`->2); `AddShader`/`ShaderNodeAddShader` (`Shader_1`->0, `Shader_2`->1).\n\
-- **Tools**: `scene_apply`, `scene_inspect` (`summary`|`full`|`schema`), `scene_render` (read-only; Tier-2 defers to `advisory`), `scene_export` (`glb`|`blend`; exit 0=pass, 1=fail, 3=degraded with `isError=true`).\n";
+- **Tools**: `scene_apply`, `scene_inspect` (`summary`|`full`|`schema`), `scene_render` (read-only; Tier-2 defers to `advisory`), `scene_export` (`glb`|`blend`|`obj`|`stl`|`ply`; exit 0=pass, 1=fail, 3=degraded with `isError=true`).\n";
 
 const TOOLS_JSON_RAW: &str = r#"[
 {"name":"scene_apply","description":"Apply Layer A/B scene tx","inputSchema":{"type":"object","required":["tx_id","ops"],"properties":{"tx_id":{"type":"string"},"state_layer":{"type":"string"},"ops":{"type":"array","items":{"type":"object"}},"gate":{"type":"object"}}}},
 {"name":"scene_inspect","description":"Inspect scene or schema","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["summary","full","schema"]},"state_layer":{"type":"string"},"summary_only":{"type":"boolean"},"top_k":{"type":"integer"}}}},
 {"name":"scene_render","description":"Read-only render and oracle","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["single","contact_6up","hero_crops"]},"focus_handles":{"type":"array","items":{"type":"string"}},"check_anchors":{"type":"boolean"},"include_image_content":{"type":"boolean"},"output_dir":{"type":"string"}}}},
-{"name":"scene_export","description":"Export scene to GLB or blend","inputSchema":{"type":"object","required":["output_path"],"properties":{"format":{"type":"string","enum":["glb","blend"]},"output_path":{"type":"string"}}}}
+{"name":"scene_export","description":"Export scene to GLB/blend/OBJ/STL/PLY","inputSchema":{"type":"object","required":["output_path"],"properties":{"format":{"type":"string","enum":["glb","blend","obj","stl","ply"]},"output_path":{"type":"string"}}}}
 ]"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

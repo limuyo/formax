@@ -12,3 +12,4 @@ formax-ir = { path = "../formax-ir" }
 formax-ipc = { path = "../formax-ipc" }
 formax-prim = { path = "../formax-prim" }
 formax-jolteon = { path = "../formax-jolteon" }
+formax-export = { path = "../formax-export" }

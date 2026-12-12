@@ -834,3 +834,175 @@ fn test_week2_e2e_worker_g0_unapplied_scale_rolls_back_atomically() {
         "IR state must remain unchanged after worker G0 rollback"
     );
 }
+
+#[test]
+fn test_scene_export_obj_stl_ply_clean() {
+    let mut server = McpServer::new();
+    let out_dir = unique_tmp_dir("export_w3_clean");
+
+    let apply = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-w3-c1",
+                    "ops": [
+                        {"layer": "A", "handle": "box1", "pipe": "box(1,1,1)"},
+                        {"layer": "A", "handle": "cyl1", "pipe": "cyl(r=0.4,h=1.0,seg=12) | translate(2,0,0)"}
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(apply["result"]["isError"], false);
+
+    // 1. OBJ export
+    let obj_path = out_dir.join("scene.obj");
+    let exp_obj = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "obj", "output_path": obj_path.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_obj["result"]["isError"], false);
+    let obj_json: Value =
+        serde_json::from_str(exp_obj["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(obj_json["status"], "pass");
+    assert_eq!(obj_json["exit_code"], 0);
+    assert_eq!(obj_json["format"], "obj");
+    assert_eq!(obj_json["mesh_count"], 2);
+    assert!(obj_json["vertex_count"].as_u64().unwrap() > 0);
+    assert!(obj_json["triangle_count"].as_u64().unwrap() > 0);
+    assert_eq!(obj_json["degraded_reasons"], json!([]));
+    let obj_txt = fs::read_to_string(&obj_path).unwrap();
+    assert!(obj_txt.contains("o "));
+    assert!(obj_txt.contains("v "));
+    assert!(obj_txt.contains("f "));
+
+    // 2. Binary STL export
+    let stl_path = out_dir.join("scene.stl");
+    let exp_stl = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "stl", "output_path": stl_path.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_stl["result"]["isError"], false);
+    let stl_json: Value =
+        serde_json::from_str(exp_stl["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stl_json["status"], "pass");
+    assert_eq!(stl_json["exit_code"], 0);
+    assert_eq!(stl_json["format"], "stl");
+    assert_eq!(stl_json["mesh_count"], 2);
+    assert_eq!(stl_json["degraded_reasons"], json!([]));
+    let tri_count = stl_json["triangle_count"].as_u64().unwrap() as usize;
+    let stl_bytes = fs::read(&stl_path).unwrap();
+    assert!(stl_bytes.starts_with(b"FormaX Binary STL v0.1.0"));
+    assert_eq!(stl_bytes.len(), 84 + 50 * tri_count);
+    assert_eq!(
+        stl_json["bytes_written"].as_u64().unwrap() as usize,
+        stl_bytes.len()
+    );
+
+    // 3. ASCII PLY export
+    let ply_path = out_dir.join("scene.ply");
+    let exp_ply = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "ply", "output_path": ply_path.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_ply["result"]["isError"], false);
+    let ply_json: Value =
+        serde_json::from_str(exp_ply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ply_json["status"], "pass");
+    assert_eq!(ply_json["exit_code"], 0);
+    assert_eq!(ply_json["format"], "ply");
+    assert_eq!(ply_json["mesh_count"], 2);
+    assert_eq!(ply_json["degraded_reasons"], json!([]));
+    let ply_txt = fs::read_to_string(&ply_path).unwrap();
+    assert!(ply_txt.starts_with("ply\nformat ascii 1.0"));
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_scene_export_obj_stl_ply_degraded_tier2() {
+    let mut server = McpServer::new();
+    let out_dir = unique_tmp_dir("export_w3_degraded");
+
+    let apply = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-w3-d1",
+                    "ops": [
+                        {"layer": "A", "handle": "box1", "pipe": "box(1,1,1)"},
+                        {
+                            "layer": "B",
+                            "handle": "box1",
+                            "op": "assign_shader",
+                            "nodes": [{"id": "m", "type": "MixShader", "inputs": {}}],
+                            "output": "m"
+                        },
+                        {"layer": "B", "handle": "sculpt_only", "op": "sculpt"}
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(apply["result"]["isError"], false);
+
+    for (id, fmt) in [(2, "obj"), (3, "stl"), (4, "ply")] {
+        let out_path = out_dir.join(format!("degraded.{fmt}"));
+        let resp = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "name": "scene_export",
+                    "arguments": {"format": fmt, "output_path": out_path.to_string_lossy()}
+                }
+            }),
+        );
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "degraded {fmt} export must set isError=true"
+        );
+        let body: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["exit_code"], 3);
+        assert_eq!(body["format"], fmt);
+        assert_eq!(body["mesh_count"], 1);
+        assert!(body["vertex_count"].as_u64().unwrap() > 0);
+        assert!(body["triangle_count"].as_u64().unwrap() > 0);
+        assert_eq!(
+            body["degraded_reasons"],
+            json!([
+                format!("MixShader_flattened_for_{fmt}_export"),
+                format!("tier2_bpy_geometry_omitted_in_{fmt}")
+            ])
+        );
+        assert!(out_path.exists());
+    }
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

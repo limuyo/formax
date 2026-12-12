@@ -353,7 +353,9 @@ def write_manifest_and_checksums(
     return manifest_path, checksums_path, payload_files
 
 
-def create_deterministic_tar_gz(staged_dir: Path, archive_path: Path) -> str:
+def create_deterministic_tar_gz(
+    staged_dir: Path, archive_path: Path, compresslevel: int = 6
+) -> str:
     """Create a deterministic .tar.gz archive from staged_dir and return its SHA-256."""
     staged_dir = staged_dir.resolve()
     root_name = staged_dir.name
@@ -371,7 +373,7 @@ def create_deterministic_tar_gz(staged_dir: Path, archive_path: Path) -> str:
 
     with archive_path.open("wb") as raw_fp:
         with gzip.GzipFile(
-            filename="", mode="wb", fileobj=raw_fp, compresslevel=9, mtime=0
+            filename="", mode="wb", fileobj=raw_fp, compresslevel=compresslevel, mtime=0
         ) as gz_fp:
             with tarfile.open(
                 fileobj=gz_fp, mode="w", format=tarfile.GNU_FORMAT
@@ -486,8 +488,17 @@ def verify_bundle(bundle_dir: Path) -> Tuple[bool, Dict[str, Any]]:
     except OSError as exc:
         errors.append(f"Failed to read {CHECKSUMS_FILENAME}: {exc}")
 
-    # 3. Verify every file listed in manifest.json
+    # 3. Verify every file listed in manifest.json (caching SHA-256 per relpath)
     verified_paths = set()
+    sha_cache: Dict[str, str] = {}
+
+    def _cached_sha256(rel_key: str, file_path: Path) -> str:
+        digest = sha_cache.get(rel_key)
+        if digest is None:
+            digest = sha256_file(file_path)
+            sha_cache[rel_key] = digest
+        return digest
+
     for rel, (expected_size, expected_sha) in sorted(manifest_files.items()):
         target = bundle_dir / Path(*rel.split("/"))
         if not target.is_file():
@@ -498,7 +509,7 @@ def verify_bundle(bundle_dir: Path) -> Tuple[bool, Dict[str, Any]]:
             errors.append(
                 f"Size mismatch for {rel}: expected {expected_size}, got {actual_size}"
             )
-        actual_sha = sha256_file(target)
+        actual_sha = _cached_sha256(rel, target)
         if actual_sha != expected_sha:
             errors.append(
                 f"Manifest SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
@@ -513,13 +524,13 @@ def verify_bundle(bundle_dir: Path) -> Tuple[bool, Dict[str, Any]]:
                 f"Checksum mismatch between {MANIFEST_FILENAME} and {CHECKSUMS_FILENAME} for {rel}"
             )
 
-    # 4. Verify every file listed in SHA256SUMS.txt
+    # 4. Verify every file listed in SHA256SUMS.txt (reusing cached payload digests)
     for rel, expected_sha in sorted(checksum_map.items()):
         target = bundle_dir / Path(*rel.split("/"))
         if not target.is_file():
             errors.append(f"Missing file listed in {CHECKSUMS_FILENAME}: {rel}")
             continue
-        actual_sha = sha256_file(target)
+        actual_sha = _cached_sha256(rel, target)
         if actual_sha != expected_sha:
             errors.append(
                 f"SHA256SUMS mismatch for {rel}: expected {expected_sha}, got {actual_sha}"
@@ -643,7 +654,10 @@ def main(argv: List[str]) -> int:
             smoke_check=smoke_check,
         )
 
-        archive_sha256 = create_deterministic_tar_gz(staged_dir, archive_path)
+        compresslevel = 1 if args.profile == "debug" else 6
+        archive_sha256 = create_deterministic_tar_gz(
+            staged_dir, archive_path, compresslevel=compresslevel
+        )
         passed = smoke_ok and archive_path.is_file()
 
         summary = {

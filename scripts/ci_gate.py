@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -50,6 +51,15 @@ MAX_TOOL_TOKENS = 650
 
 # Gate 2 forbidden license patterns (case-insensitive)
 FORBIDDEN_LICENSE_RE = re.compile(r"(?:^|[^a-z])(a?l?gpl)(?:[^a-z]|$)", re.IGNORECASE)
+
+# Gate 2 leaf crates that must have zero workspace-internal crate dependencies
+LEAF_CRATES: Tuple[str, ...] = ("formax-ir", "formax-prim", "formax-jolteon")
+
+# Gate 2 CI workflow files that must remain byte-identical
+CI_WORKFLOW_PAIR: Tuple[Path, Path] = (
+    Path("scripts") / "github-ci.yml",
+    Path(".github") / "workflows" / "ci.yml",
+)
 
 # Gate 3 regex tokenizer (words + punctuation)
 TOKEN_RE = re.compile(r"\w+|[^\w\s]")
@@ -361,11 +371,171 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
     )
 
 
+def _read_workspace_version(workspace_root: Path) -> Tuple[Optional[str], Optional[str]]:
+    """Read [workspace.package].version from Cargo.toml (stdlib only)."""
+    cargo_toml = workspace_root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return None, f"Cargo.toml not found at {cargo_toml}"
+
+    raw = cargo_toml.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        data = tomllib.loads(raw)
+        version = data.get("workspace", {}).get("package", {}).get("version")
+        if isinstance(version, str) and version.strip():
+            return version.strip(), None
+    except ImportError:
+        pass
+    except Exception as exc:
+        return None, f"Failed to parse Cargo.toml: {exc}"
+
+    in_ws_pkg = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            in_ws_pkg = stripped == "[workspace.package]"
+            continue
+        if in_ws_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1).strip(), None
+
+    return None, "Missing [workspace.package].version in Cargo.toml"
+
+
+def _check_leaf_crate_isolation(
+    meta: Dict[str, object],
+    packages_by_id: Dict[str, Dict[str, object]],
+    nodes: List[Dict[str, object]],
+) -> Tuple[List[str], List[str]]:
+    """Enforce zero workspace-internal dependencies for leaf crates."""
+    violations: List[str] = []
+    details: List[str] = []
+
+    raw_members = meta.get("workspace_members") or []
+    workspace_member_ids = {pid for pid in raw_members if isinstance(pid, str)}
+    workspace_member_names = {
+        str(packages_by_id[pid].get("name", ""))
+        for pid in workspace_member_ids
+        if pid in packages_by_id
+    }
+    packages_by_name = {
+        str(packages_by_id[pid].get("name", "")): packages_by_id[pid]
+        for pid in workspace_member_ids
+        if pid in packages_by_id
+    }
+    nodes_by_id = {
+        str(node.get("id", "")): node for node in nodes if isinstance(node, dict)
+    }
+
+    for leaf in LEAF_CRATES:
+        pkg = packages_by_name.get(leaf)
+        if pkg is None:
+            violations.append(f"leaf isolation: missing workspace crate '{leaf}'")
+            continue
+
+        internal_deps = set()
+        for dep in pkg.get("dependencies", []) or []:
+            if not isinstance(dep, dict):
+                continue
+            dep_name = str(dep.get("name", ""))
+            if dep_name in workspace_member_names or dep.get("path"):
+                internal_deps.add(dep_name or str(dep.get("path")))
+
+        pkg_id = str(pkg.get("id", ""))
+        node = nodes_by_id.get(pkg_id)
+        if node is not None:
+            for dep_id in node.get("dependencies", []) or []:
+                if dep_id in workspace_member_ids and dep_id != pkg_id:
+                    dep_pkg = packages_by_id.get(dep_id)
+                    internal_deps.add(
+                        str(dep_pkg.get("name", dep_id)) if dep_pkg else str(dep_id)
+                    )
+
+        if internal_deps:
+            violations.append(
+                f"leaf isolation: '{leaf}' must have 0 workspace-internal deps, "
+                f"found: {', '.join(sorted(internal_deps))}"
+            )
+
+    if not violations:
+        details.append(
+            f"Leaf crate isolation: PASS ({', '.join(LEAF_CRATES)} have 0 workspace-internal deps)"
+        )
+    return violations, details
+
+
+def _check_ci_workflow_sync(workspace_root: Path) -> Tuple[List[str], List[str]]:
+    """Enforce scripts/github-ci.yml and .github/workflows/ci.yml are byte-identical."""
+    path_a = workspace_root / CI_WORKFLOW_PAIR[0]
+    path_b = workspace_root / CI_WORKFLOW_PAIR[1]
+    violations: List[str] = []
+    details: List[str] = []
+
+    if not path_a.is_file():
+        violations.append(f"CI workflow sync: missing {CI_WORKFLOW_PAIR[0].as_posix()}")
+    if not path_b.is_file():
+        violations.append(f"CI workflow sync: missing {CI_WORKFLOW_PAIR[1].as_posix()}")
+    if violations:
+        return violations, details
+
+    bytes_a = path_a.read_bytes()
+    bytes_b = path_b.read_bytes()
+    sha_a = hashlib.sha256(bytes_a).hexdigest()[:12]
+    sha_b = hashlib.sha256(bytes_b).hexdigest()[:12]
+    if bytes_a != bytes_b:
+        violations.append(
+            f"CI workflow sync: {CI_WORKFLOW_PAIR[0].as_posix()} ({sha_a}) != "
+            f"{CI_WORKFLOW_PAIR[1].as_posix()} ({sha_b})"
+        )
+    else:
+        details.append(
+            f"CI workflow sync: PASS ({CI_WORKFLOW_PAIR[0].as_posix()} == "
+            f"{CI_WORKFLOW_PAIR[1].as_posix()}, sha256={sha_a})"
+        )
+    return violations, details
+
+
+def _check_changelog_version_sync(workspace_root: Path) -> Tuple[List[str], List[str]]:
+    """Enforce Cargo.toml version matches CHANGELOG.md ## [<version>] if CHANGELOG.md exists."""
+    violations: List[str] = []
+    details: List[str] = []
+
+    version, err = _read_workspace_version(workspace_root)
+    if err or not version:
+        violations.append(f"changelog version sync: {err or 'unknown version error'}")
+        return violations, details
+
+    changelog = workspace_root / "CHANGELOG.md"
+    if not changelog.is_file():
+        details.append(
+            f"CHANGELOG.md version sync: SKIP (CHANGELOG.md not present; Cargo.toml={version})"
+        )
+        return violations, details
+
+    text = changelog.read_text(encoding="utf-8")
+    pattern = re.compile(rf"^##\s+\[{re.escape(version)}\]", re.MULTILINE)
+    if not pattern.search(text):
+        violations.append(
+            f"changelog version sync: CHANGELOG.md missing heading '## [{version}]' "
+            f"matching Cargo.toml [workspace.package].version"
+        )
+    else:
+        details.append(
+            f"CHANGELOG.md version sync: PASS (## [{version}] matches Cargo.toml)"
+        )
+    return violations, details
+
+
 def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
-    """Gate 2: Zero-GPL Dependency Tree Blocker.
+    """Gate 2: Zero-GPL Dependency Tree Blocker, Leaf Isolation & Repo Sync.
 
     Also returns the Cargo target_directory from metadata for downstream gates.
     """
+    gate_name = "Zero-GPL, Leaf Isolation & Repo Sync"
     rc, stdout, stderr = run_cmd(
         ["cargo", "metadata", "--format-version", "1"], cwd=workspace_root
     )
@@ -373,7 +543,7 @@ def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
         return (
             GateResult(
                 "Gate 2",
-                "Zero-GPL Dependency Tree Blocker",
+                gate_name,
                 "FAIL",
                 f"cargo metadata failed (exit {rc})",
                 [stderr.strip() or stdout.strip()],
@@ -390,6 +560,7 @@ def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
     resolved_ids = [node["id"] for node in nodes] if nodes else list(packages_by_id.keys())
 
     violations: List[str] = []
+    details: List[str] = []
     checked = 0
 
     for pkg_id in resolved_ids:
@@ -443,14 +614,28 @@ def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
                         f"{name} {version}: missing license_file '{lic_file}'"
                     )
 
+    if not violations:
+        details.append(
+            f"Checked {checked} resolved packages: all non-GPL and explicitly licensed."
+        )
+
+    # Mechanical enforcement: leaf crate isolation, CI YAML byte-identity, CHANGELOG sync
+    for check_violations, check_details in (
+        _check_leaf_crate_isolation(meta, packages_by_id, nodes),
+        _check_ci_workflow_sync(workspace_root),
+        _check_changelog_version_sync(workspace_root),
+    ):
+        violations.extend(check_violations)
+        details.extend(check_details)
+
     if violations:
         return (
             GateResult(
                 "Gate 2",
-                "Zero-GPL Dependency Tree Blocker",
+                gate_name,
                 "FAIL",
-                f"{len(violations)} violation(s) across {checked} resolved packages",
-                violations,
+                f"{len(violations)} violation(s) across {checked} pkgs & repo checks",
+                violations + details,
             ),
             target_dir,
         )
@@ -458,51 +643,44 @@ def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
     return (
         GateResult(
             "Gate 2",
-            "Zero-GPL Dependency Tree Blocker",
+            gate_name,
             "PASS",
-            f"0 violations across {checked} resolved packages",
-            [f"Checked {checked} resolved packages: all non-GPL and explicitly licensed."],
+            f"0 violations ({checked} pkgs, {len(LEAF_CRATES)} leaf crates isolated, CI YAML synced)",
+            details,
         ),
         target_dir,
     )
 
+def build_workspace_binaries(
+    workspace_root: Path,
+    target_dir: Optional[Path],
+    packages: List[str],
+) -> Tuple[Dict[str, Path], str]:
+    """Build one or more workspace binaries in a single cargo build invocation."""
+    if not packages:
+        return {}, ""
 
-def build_mcp_binary(workspace_root: Path, target_dir: Optional[Path]) -> Tuple[Optional[Path], str]:
-    """Build formax-mcp binary and return its path."""
-    rc, stdout, stderr = run_cmd(
-        ["cargo", "build", "--quiet", "-p", "formax-mcp"], cwd=workspace_root
-    )
+    cmd = ["cargo", "build", "--quiet"]
+    for pkg in packages:
+        cmd.extend(["-p", pkg])
+
+    rc, stdout, stderr = run_cmd(cmd, cwd=workspace_root)
     if rc != 0:
-        return None, f"cargo build -p formax-mcp failed (exit {rc}): {(stderr or stdout).strip()}"
-
-    base_target = target_dir if target_dir is not None else (workspace_root / "target")
-    exe_name = "formax-mcp.exe" if os.name == "nt" else "formax-mcp"
-    bin_path = base_target / "debug" / exe_name
-    if not bin_path.is_file():
-        return None, f"Expected binary not found at {bin_path}"
-    return bin_path, ""
-
-
-def build_bench_binary(
-    workspace_root: Path, target_dir: Optional[Path]
-) -> Tuple[Optional[Path], str]:
-    """Build formax-bench binary and return its path."""
-    rc, stdout, stderr = run_cmd(
-        ["cargo", "build", "--quiet", "-p", "formax-bench"], cwd=workspace_root
-    )
-    if rc != 0:
+        pkg_list = " ".join(f"-p {p}" for p in packages)
         return (
-            None,
-            f"cargo build -p formax-bench failed (exit {rc}): {(stderr or stdout).strip()}",
+            {},
+            f"cargo build {pkg_list} failed (exit {rc}): {(stderr or stdout).strip()}",
         )
 
     base_target = target_dir if target_dir is not None else (workspace_root / "target")
-    exe_name = "formax-bench.exe" if os.name == "nt" else "formax-bench"
-    bin_path = base_target / "debug" / exe_name
-    if not bin_path.is_file():
-        return None, f"Expected binary not found at {bin_path}"
-    return bin_path, ""
-
+    bins: Dict[str, Path] = {}
+    for pkg in packages:
+        exe_name = f"{pkg}.exe" if os.name == "nt" else pkg
+        bin_path = base_target / "debug" / exe_name
+        if not bin_path.is_file():
+            return {}, f"Expected binary not found at {bin_path}"
+        bins[pkg] = bin_path
+    return bins, ""
 
 def gate_3_mcp_token_cost(workspace_root: Path, mcp_bin: Path) -> GateResult:
     """Gate 3: MCP Tool Token Cost (measure-tool-cost <= 650)."""
@@ -898,9 +1076,6 @@ def gate_8_release_packaging(
 ) -> GateResult:
     """Gate 8: Week 4 v0.1.0 Release Packaging & Checksums."""
     gate_name = "Week 4 v0.1.0 Release Packaging & Checksums"
-    details: List[str] = []
-    failures: List[str] = []
-
     release_script = workspace_root / "scripts" / "release_package.py"
     if not release_script.is_file():
         return GateResult(
@@ -911,124 +1086,155 @@ def gate_8_release_packaging(
             [f"Expected release packaging script at {release_script}"],
         )
 
-    # 1. Run Python unittest suite in scripts/
-    rc_ut, ut_out, ut_err = run_cmd(
-        [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"],
-        cwd=workspace_root,
-    )
-    combined = (ut_out + "\n" + ut_err).strip()
-    ut_summary = ""
-    for line in combined.splitlines():
-        if line.startswith("Ran "):
-            ut_summary = line.strip()
-    if rc_ut == 0:
-        details.append(f"unittest scripts: PASS ({ut_summary or 'OK'})")
-    else:
-        failures.append(f"unittest scripts (exit {rc_ut})")
-        details.append(f"unittest scripts: FAIL (exit {rc_ut})")
-        for line in combined.splitlines()[-12:]:
-            if line.strip():
-                details.append(f"  {line.rstrip()}")
-
-    # 2. Run release_package.py into a temporary directory and verify staged bundle
-    pkg_version = "?"
-    archive_sha_short = "?"
-    file_count: Optional[int] = None
-    with tempfile.TemporaryDirectory(prefix="formax-ci-gate8-") as tmpdir:
-        pkg_cmd = [
-            sys.executable,
-            str(release_script),
-            "--profile",
-            "debug",
-            "--out-dir",
-            tmpdir,
-            "--workspace-root",
-            str(workspace_root),
-        ]
-        if skip_build:
-            pkg_cmd.append("--skip-build")
-
-        rc_pkg, pkg_out, pkg_err = run_cmd(pkg_cmd, cwd=workspace_root)
-        payload: Optional[Dict[str, object]] = None
-        if pkg_out.strip():
-            try:
-                parsed = json.loads(pkg_out)
-                if isinstance(parsed, dict):
-                    payload = parsed
-            except json.JSONDecodeError as exc:
-                failures.append("release_package invalid JSON")
-                details.append(f"release_package.py: FAIL (invalid JSON: {exc})")
-
-        if rc_pkg != 0 or payload is None:
-            failures.append(f"release_package.py (exit {rc_pkg})")
-            details.append(f"release_package.py: FAIL (exit {rc_pkg})")
-            if pkg_err.strip() or pkg_out.strip():
-                details.append(f"  {(pkg_err or pkg_out).strip()[:400]}")
+    def _run_scripts_unittest() -> Tuple[List[str], List[str], str]:
+        ut_details: List[str] = []
+        ut_failures: List[str] = []
+        rc_ut, ut_out, ut_err = run_cmd(
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "scripts",
+                "-p",
+                "test_*.py",
+                "-v",
+            ],
+            cwd=workspace_root,
+        )
+        combined = (ut_out + "\n" + ut_err).strip()
+        ut_summary = ""
+        for line in combined.splitlines():
+            if line.startswith("Ran "):
+                ut_summary = line.strip()
+        if rc_ut == 0:
+            ut_details.append(f"unittest scripts: PASS ({ut_summary or 'OK'})")
         else:
-            pkg_pass = payload.get("pass") is True
-            smoke_ok = payload.get("smoke_ok") is True
-            pkg_version = str(payload.get("version", "?"))
-            archive_sha = str(payload.get("archive_sha256", ""))
-            archive_sha_short = archive_sha[:12] if archive_sha else "?"
-            fc = payload.get("file_count")
-            file_count = fc if isinstance(fc, int) else None
-            bundle_dir_raw = payload.get("bundle_dir")
-            archive_path_raw = payload.get("archive_path")
+            ut_failures.append(f"unittest scripts (exit {rc_ut})")
+            ut_details.append(f"unittest scripts: FAIL (exit {rc_ut})")
+            for line in combined.splitlines()[-12:]:
+                if line.strip():
+                    ut_details.append(f"  {line.rstrip()}")
+        return ut_details, ut_failures, ut_summary
 
-            if pkg_pass and smoke_ok:
-                details.append(
-                    f"release_package.py: PASS (v{pkg_version}, files={file_count}, "
-                    f"smoke_ok={smoke_ok}, sha256={archive_sha_short})"
-                )
+    def _run_package_and_verify() -> Tuple[List[str], List[str], str, str, Optional[int]]:
+        pkg_details: List[str] = []
+        pkg_failures: List[str] = []
+        pkg_version = "?"
+        archive_sha_short = "?"
+        file_count: Optional[int] = None
+
+        with tempfile.TemporaryDirectory(prefix="formax-ci-gate8-") as tmpdir:
+            pkg_cmd = [
+                sys.executable,
+                str(release_script),
+                "--profile",
+                "debug",
+                "--out-dir",
+                tmpdir,
+                "--workspace-root",
+                str(workspace_root),
+            ]
+            if skip_build:
+                pkg_cmd.append("--skip-build")
+
+            rc_pkg, pkg_out, pkg_err = run_cmd(pkg_cmd, cwd=workspace_root)
+            payload: Optional[Dict[str, object]] = None
+            if pkg_out.strip():
+                try:
+                    parsed = json.loads(pkg_out)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except json.JSONDecodeError as exc:
+                    pkg_failures.append("release_package invalid JSON")
+                    pkg_details.append(f"release_package.py: FAIL (invalid JSON: {exc})")
+
+            if rc_pkg != 0 or payload is None:
+                pkg_failures.append(f"release_package.py (exit {rc_pkg})")
+                pkg_details.append(f"release_package.py: FAIL (exit {rc_pkg})")
+                if pkg_err.strip() or pkg_out.strip():
+                    pkg_details.append(f"  {(pkg_err or pkg_out).strip()[:400]}")
             else:
-                failures.append("release_package contract mismatch")
-                details.append(
-                    f"release_package.py: FAIL (pass={pkg_pass!r}, smoke_ok={smoke_ok!r})"
-                )
+                pkg_pass = payload.get("pass") is True
+                smoke_ok = payload.get("smoke_ok") is True
+                pkg_version = str(payload.get("version", "?"))
+                archive_sha = str(payload.get("archive_sha256", ""))
+                archive_sha_short = archive_sha[:12] if archive_sha else "?"
+                fc = payload.get("file_count")
+                file_count = fc if isinstance(fc, int) else None
+                bundle_dir_raw = payload.get("bundle_dir")
+                archive_path_raw = payload.get("archive_path")
 
-            staged_dir: Optional[Path] = None
-            if isinstance(bundle_dir_raw, str) and Path(bundle_dir_raw).is_dir():
-                staged_dir = Path(bundle_dir_raw)
-            elif isinstance(archive_path_raw, str):
-                candidate = Path(archive_path_raw).with_name(
-                    Path(archive_path_raw).name.removesuffix(".tar.gz")
-                )
-                if candidate.is_dir():
-                    staged_dir = candidate
-
-            if staged_dir is None:
-                failures.append("missing staged bundle dir")
-                details.append("--verify-bundle: FAIL (could not locate staged bundle directory)")
-            else:
-                rc_v, v_out, v_err = run_cmd(
-                    [
-                        sys.executable,
-                        str(release_script),
-                        "--verify-bundle",
-                        str(staged_dir),
-                    ],
-                    cwd=workspace_root,
-                )
-                v_ok = False
-                verified_files = 0
-                if v_out.strip():
-                    try:
-                        v_payload = json.loads(v_out)
-                        if isinstance(v_payload, dict):
-                            v_ok = v_payload.get("pass") is True
-                            vf = v_payload.get("verified_files")
-                            verified_files = vf if isinstance(vf, int) else 0
-                    except json.JSONDecodeError:
-                        v_ok = False
-                if rc_v == 0 and v_ok:
-                    details.append(
-                        f"--verify-bundle: PASS ({verified_files} files verified)"
+                if pkg_pass and smoke_ok:
+                    pkg_details.append(
+                        f"release_package.py: PASS (v{pkg_version}, files={file_count}, "
+                        f"smoke_ok={smoke_ok}, sha256={archive_sha_short})"
                     )
                 else:
-                    failures.append(f"--verify-bundle (exit {rc_v})")
-                    details.append(f"--verify-bundle: FAIL (exit {rc_v})")
-                    if v_err.strip() or v_out.strip():
-                        details.append(f"  {(v_err or v_out).strip()[:400]}")
+                    pkg_failures.append("release_package contract mismatch")
+                    pkg_details.append(
+                        f"release_package.py: FAIL (pass={pkg_pass!r}, smoke_ok={smoke_ok!r})"
+                    )
+
+                staged_dir: Optional[Path] = None
+                if isinstance(bundle_dir_raw, str) and Path(bundle_dir_raw).is_dir():
+                    staged_dir = Path(bundle_dir_raw)
+                elif isinstance(archive_path_raw, str):
+                    candidate = Path(archive_path_raw).with_name(
+                        Path(archive_path_raw).name.removesuffix(".tar.gz")
+                    )
+                    if candidate.is_dir():
+                        staged_dir = candidate
+
+                if staged_dir is None:
+                    pkg_failures.append("missing staged bundle dir")
+                    pkg_details.append(
+                        "--verify-bundle: FAIL (could not locate staged bundle directory)"
+                    )
+                else:
+                    rc_v, v_out, v_err = run_cmd(
+                        [
+                            sys.executable,
+                            str(release_script),
+                            "--verify-bundle",
+                            str(staged_dir),
+                        ],
+                        cwd=workspace_root,
+                    )
+                    v_ok = False
+                    verified_files = 0
+                    if v_out.strip():
+                        try:
+                            v_payload = json.loads(v_out)
+                            if isinstance(v_payload, dict):
+                                v_ok = v_payload.get("pass") is True
+                                vf = v_payload.get("verified_files")
+                                verified_files = vf if isinstance(vf, int) else 0
+                        except json.JSONDecodeError:
+                            v_ok = False
+                    if rc_v == 0 and v_ok:
+                        pkg_details.append(
+                            f"--verify-bundle: PASS ({verified_files} files verified)"
+                        )
+                    else:
+                        pkg_failures.append(f"--verify-bundle (exit {rc_v})")
+                        pkg_details.append(f"--verify-bundle: FAIL (exit {rc_v})")
+                        if v_err.strip() or v_out.strip():
+                            pkg_details.append(f"  {(v_err or v_out).strip()[:400]}")
+
+        return pkg_details, pkg_failures, pkg_version, archive_sha_short, file_count
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_ut = pool.submit(_run_scripts_unittest)
+        fut_pkg = pool.submit(_run_package_and_verify)
+        ut_details, ut_failures, ut_summary = fut_ut.result()
+        pkg_details, pkg_failures, pkg_version, archive_sha_short, file_count = (
+            fut_pkg.result()
+        )
+
+    details = ut_details + pkg_details
+    failures = ut_failures + pkg_failures
 
     if not failures:
         return GateResult(
@@ -1046,7 +1252,6 @@ def gate_8_release_packaging(
         f"Failed: {', '.join(failures)}",
         details[-25:],
     )
-
 
 def print_report(results: List[GateResult]) -> None:
     """Print a clean ASCII pass/fail summary table and per-gate details."""
@@ -1112,109 +1317,123 @@ def main(argv: List[str]) -> int:
     args = parse_args(argv)
     workspace_root = args.workspace_root.resolve()
 
-    results: List[GateResult] = []
+    gate_results: Dict[int, GateResult] = {}
 
-    # Gate 1: Per-Crate & Worker Production LOC Budget
-    results.append(gate_1_loc_budget(workspace_root))
+    # Phase 1 (Parallel): Gate 1 (LOC), Gate 2 (Zero-GPL + mechanical checks), Gate 6 (Worker)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_g1 = pool.submit(gate_1_loc_budget, workspace_root)
+        fut_g2 = pool.submit(gate_2_zero_gpl, workspace_root)
+        fut_g6 = pool.submit(gate_6_blender_worker, workspace_root)
 
-    # Gate 2: Zero-GPL Dependency Tree Blocker
-    g2, target_dir = gate_2_zero_gpl(workspace_root)
-    results.append(g2)
+        gate_results[1] = fut_g1.result()
+        g2_result, target_dir = fut_g2.result()
+        gate_results[2] = g2_result
+        gate_results[6] = fut_g6.result()
 
-    # Gates 3 & 4: MCP Binary Gates
-    if args.skip_mcp_bin:
-        results.append(
-            GateResult(
+    # Phase 2 (Sequential Cargo lock-safe): Gate 5 (fmt/check/clippy/test), then merged cargo build
+    gate_results[5] = gate_5_workspace_tests(workspace_root)
+
+    packages_to_build: List[str] = []
+    if not args.skip_mcp_bin:
+        packages_to_build.append("formax-mcp")
+    if not args.skip_bench_bin:
+        packages_to_build.append("formax-bench")
+
+    built_bins: Dict[str, Path] = {}
+    build_err = ""
+    if packages_to_build:
+        built_bins, build_err = build_workspace_binaries(
+            workspace_root, target_dir, packages_to_build
+        )
+
+    # Phase 3 (Parallel): Independent post-build gates (Gates 3, 4, 7, 8)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures: Dict[int, object] = {}
+
+        # Gates 3 & 4: MCP Binary Gates
+        if args.skip_mcp_bin:
+            gate_results[3] = GateResult(
                 "Gate 3",
                 "MCP Tool Token Cost (<= 650)",
                 "SKIP",
                 "Skipped via --skip-mcp-bin",
                 ["Skipped by CLI flag."],
             )
-        )
-        results.append(
-            GateResult(
+            gate_results[4] = GateResult(
                 "Gate 4",
                 "Gemini Schema Compat & Determinism",
                 "SKIP",
                 "Skipped via --skip-mcp-bin",
                 ["Skipped by CLI flag."],
             )
-        )
-    else:
-        mcp_bin, build_err = build_mcp_binary(workspace_root, target_dir)
-        if mcp_bin is None:
-            results.append(
-                GateResult(
-                    "Gate 3",
-                    "MCP Tool Token Cost (<= 650)",
-                    "FAIL",
-                    "Failed to build formax-mcp",
-                    [build_err],
-                )
+        elif "formax-mcp" not in built_bins:
+            gate_results[3] = GateResult(
+                "Gate 3",
+                "MCP Tool Token Cost (<= 650)",
+                "FAIL",
+                "Failed to build formax-mcp",
+                [build_err],
             )
-            results.append(
-                GateResult(
-                    "Gate 4",
-                    "Gemini Schema Compat & Determinism",
-                    "FAIL",
-                    "Failed to build formax-mcp",
-                    [build_err],
-                )
+            gate_results[4] = GateResult(
+                "Gate 4",
+                "Gemini Schema Compat & Determinism",
+                "FAIL",
+                "Failed to build formax-mcp",
+                [build_err],
             )
         else:
-            results.append(gate_3_mcp_token_cost(workspace_root, mcp_bin))
-            results.append(gate_4_gemini_compat_and_determinism(workspace_root, mcp_bin))
+            mcp_bin = built_bins["formax-mcp"]
+            futures[3] = pool.submit(gate_3_mcp_token_cost, workspace_root, mcp_bin)
+            futures[4] = pool.submit(
+                gate_4_gemini_compat_and_determinism, workspace_root, mcp_bin
+            )
 
-    # Gate 5: Workspace Format, Unused Deps, Clippy & Tests
-    results.append(gate_5_workspace_tests(workspace_root))
-
-    # Gate 6: Week 2 Blender Worker Self-Check & Unit Tests
-    results.append(gate_6_blender_worker(workspace_root))
-
-    # Gate 7: Week 3 Visual Regression & Perf Profile
-    if args.skip_bench_bin:
-        results.append(
-            GateResult(
+        # Gate 7: Visual Regression & Perf Profile
+        if args.skip_bench_bin:
+            gate_results[7] = GateResult(
                 "Gate 7",
                 "Week 3 Visual Regression & Perf Profile",
                 "SKIP",
                 "Skipped via --skip-bench-bin",
                 ["Skipped by CLI flag."],
             )
-        )
-    else:
-        bench_bin, bench_build_err = build_bench_binary(workspace_root, target_dir)
-        if bench_bin is None:
-            results.append(
-                GateResult(
-                    "Gate 7",
-                    "Week 3 Visual Regression & Perf Profile",
-                    "FAIL",
-                    "Failed to build formax-bench",
-                    [bench_build_err],
-                )
+        elif "formax-bench" not in built_bins:
+            gate_results[7] = GateResult(
+                "Gate 7",
+                "Week 3 Visual Regression & Perf Profile",
+                "FAIL",
+                "Failed to build formax-bench",
+                [build_err],
             )
         else:
-            results.append(gate_7_visual_regression_and_perf(workspace_root, bench_bin))
+            bench_bin = built_bins["formax-bench"]
+            futures[7] = pool.submit(
+                gate_7_visual_regression_and_perf, workspace_root, bench_bin
+            )
 
-    # Gate 8: Week 4 v0.1.0 Release Packaging & Checksums
-    if args.skip_release_pkg:
-        results.append(
-            GateResult(
+        # Gate 8: Release Packaging & Checksums
+        if args.skip_release_pkg:
+            gate_results[8] = GateResult(
                 "Gate 8",
                 "Week 4 v0.1.0 Release Packaging & Checksums",
                 "SKIP",
                 "Skipped via --skip-release-pkg",
                 ["Skipped by CLI flag."],
             )
-        )
-    else:
-        reuse_debug_bins = (not args.skip_mcp_bin) and (not args.skip_bench_bin)
-        results.append(
-            gate_8_release_packaging(workspace_root, skip_build=reuse_debug_bins)
-        )
+        else:
+            reuse_debug_bins = (
+                ("formax-mcp" in built_bins) and ("formax-bench" in built_bins)
+            )
+            futures[8] = pool.submit(
+                gate_8_release_packaging,
+                workspace_root,
+                skip_build=reuse_debug_bins,
+            )
 
+        for gate_num, fut in futures.items():
+            gate_results[gate_num] = fut.result()  # type: ignore[attr-defined]
+
+    results = [gate_results[i] for i in range(1, 9)]
     print_report(results)
 
     any_failed = any(r.status == "FAIL" for r in results)

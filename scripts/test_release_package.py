@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -227,6 +228,44 @@ class TestReleasePackage(unittest.TestCase):
             v_report = json.loads(v_proc.stdout)
             self.assertTrue(v_report["pass"])
 
+
+    def test_deterministic_archive_both_compress_levels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bundle_a = tmp_path / "run_a" / "formax-v0.1.0-linux-x86_64"
+            bundle_b = tmp_path / "run_b" / "formax-v0.1.0-linux-x86_64"
+            _make_synthetic_bundle(bundle_a)
+            _make_synthetic_bundle(bundle_b)
+            for p_item in bundle_b.rglob("*"):
+                os.utime(p_item, (1700000000, 1700000000))
+
+            for level in (1, 6):
+                arch_a = tmp_path / f"a_lvl{level}.tar.gz"
+                arch_b = tmp_path / f"b_lvl{level}.tar.gz"
+                sha_a = rp.create_deterministic_tar_gz(bundle_a, arch_a, compresslevel=level)
+                sha_b = rp.create_deterministic_tar_gz(bundle_b, arch_b, compresslevel=level)
+                self.assertEqual(sha_a, sha_b)
+                self.assertEqual(arch_a.read_bytes(), arch_b.read_bytes())
+
+    def test_verify_bundle_hashes_each_file_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "formax-v0.1.0-linux-x86_64"
+            _make_synthetic_bundle(bundle_dir)
+
+            hashed_paths = []
+            orig_sha256 = rp.sha256_file
+
+            def _counting_sha256(path: Path) -> str:
+                hashed_paths.append(path.resolve())
+                return orig_sha256(path)
+
+            with mock.patch.object(rp, "sha256_file", side_effect=_counting_sha256):
+                ok, report = rp.verify_bundle(bundle_dir)
+
+            self.assertTrue(ok, msg=report)
+            # 6 payload files + manifest.json = 7 unique files, each hashed exactly once
+            self.assertEqual(len(hashed_paths), len(set(hashed_paths)))
+            self.assertEqual(len(hashed_paths), report["verified_files"])
 
 if __name__ == "__main__":
     unittest.main()

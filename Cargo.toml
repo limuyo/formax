@@ -5,6 +5,7 @@ members = [
     "crates/formax-prim",
     "crates/formax-jolteon",
     "crates/formax-mcp",
+    "crates/formax-ipc",
 ]
 
 [workspace.package]

@@ -10,7 +10,7 @@ env:
 
 jobs:
   ci:
-    name: Format, Clippy & Week 1 CI Gates (${{ matrix.os }})
+    name: Format, Clippy & Week 1-2 CI Gates (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -40,5 +40,5 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Week 1 RFC v4.0 CI gates
+      - name: Run Week 1-2 RFC v4.0 CI gates (Gates 1-6)
         run: python scripts/ci_gate.py

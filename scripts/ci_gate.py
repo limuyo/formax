@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""FormaX Week 1 RFC v4.0 CI Gate Runner (Python 3 stdlib only).
+"""FormaX Week 1-2 RFC v4.0 CI Gate Runner (Python 3 stdlib only).
 
-Runs all 5 Week 1 release gates by default:
-  1. Per-Crate Production LOC Budget
+Runs all 6 release gates by default:
+  1. Per-Crate & Worker Production LOC Budget
   2. Zero-GPL Dependency Tree Blocker
   3. MCP Tool Token Cost (measure-tool-cost <= 650)
   4. Gemini Schema Compat & Byte-Determinism (--schema-compat gemini)
-  5. Workspace Format, Clippy & Tests (cargo fmt, clippy, test with -D warnings)
+  5. Workspace Format, Unused Deps, Clippy & Tests (zero warnings)
+  6. Week 2 Blender Worker Self-Check & Unit Tests
 
 Exits 0 ONLY if all active gates pass.
 """
@@ -26,14 +27,17 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-# Gate 1 hard production LOC caps (RFC v4.0 Week 1)
+# Gate 1 hard production LOC caps (RFC v4.0 Week 1-2)
 CRATE_LOC_CAPS: Dict[str, int] = {
     "formax-ir": 850,
     "formax-prim": 350,
     "formax-jolteon": 1050,
-    "formax-mcp": 750,
+    "formax-mcp": 850,
+    "formax-ipc": 650,
 }
-WEEK1_TOTAL_LOC_CAP = 3000
+WORKER_PY_REL_PATH = Path("workers") / "blender_worker.py"
+WORKER_PY_LOC_CAP = 650
+WEEK12_RUST_LOC_CAP = 3750
 V010_OVERALL_LOC_CAP = 8000
 
 # Gate 3 token budget cap
@@ -245,6 +249,18 @@ def count_rust_prod_loc(file_path: Path) -> int:
     return prod_loc
 
 
+def count_python_prod_loc(file_path: Path) -> int:
+    """Count non-blank, non-comment (#) lines in a Python source file."""
+    source = file_path.read_text(encoding="utf-8")
+    loc = 0
+    for line in source.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        loc += 1
+    return loc
+
+
 ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;]*[A-Za-z]|\([0-9A-Za-z])")
 
 
@@ -269,10 +285,10 @@ def run_cmd(
 
 
 def gate_1_loc_budget(workspace_root: Path) -> GateResult:
-    """Gate 1: Per-Crate Production LOC Budget."""
+    """Gate 1: Per-Crate & Worker Production LOC Budget."""
     details: List[str] = []
     failed = False
-    week1_total = 0
+    week12_rust_total = 0
 
     for crate_name, cap in CRATE_LOC_CAPS.items():
         src_dir = workspace_root / "crates" / crate_name / "src"
@@ -283,7 +299,7 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
 
         rs_files = sorted(src_dir.rglob("*.rs"))
         crate_loc = sum(count_rust_prod_loc(p) for p in rs_files)
-        week1_total += crate_loc
+        week12_rust_total += crate_loc
         ok = crate_loc <= cap
         if not ok:
             failed = True
@@ -292,21 +308,37 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
             f"{crate_name}: {crate_loc} / {cap} LOC ({len(rs_files)} files) [{mark}]"
         )
 
-    # Also compute overall workspace crates/*/src LOC for v0.1.0 overall cap
-    overall_total = 0
+    worker_py = workspace_root / WORKER_PY_REL_PATH
+    worker_loc = 0
+    if not worker_py.is_file():
+        failed = True
+        details.append(f"{WORKER_PY_REL_PATH.as_posix()}: MISSING file ({worker_py})")
+    else:
+        worker_loc = count_python_prod_loc(worker_py)
+        ok = worker_loc <= WORKER_PY_LOC_CAP
+        if not ok:
+            failed = True
+        mark = "OK" if ok else "EXCEEDED"
+        details.append(
+            f"{WORKER_PY_REL_PATH.as_posix()}: {worker_loc} / {WORKER_PY_LOC_CAP} LOC [{mark}]"
+        )
+
+    # Also compute overall workspace production LOC (crates/*/src + worker) for v0.1.0 overall cap
+    overall_rust_total = 0
     crates_dir = workspace_root / "crates"
     if crates_dir.is_dir():
         for rs_file in sorted(crates_dir.glob("*/src/**/*.rs")):
-            overall_total += count_rust_prod_loc(rs_file)
+            overall_rust_total += count_rust_prod_loc(rs_file)
+    overall_total = overall_rust_total + worker_loc
 
-    if week1_total > WEEK1_TOTAL_LOC_CAP:
+    if week12_rust_total > WEEK12_RUST_LOC_CAP:
         failed = True
     if overall_total > V010_OVERALL_LOC_CAP:
         failed = True
 
     details.append(
-        f"Week 1 total: {week1_total} / {WEEK1_TOTAL_LOC_CAP} LOC "
-        f"[{'OK' if week1_total <= WEEK1_TOTAL_LOC_CAP else 'EXCEEDED'}]"
+        f"Week 1-2 Rust total: {week12_rust_total} / {WEEK12_RUST_LOC_CAP} LOC "
+        f"[{'OK' if week12_rust_total <= WEEK12_RUST_LOC_CAP else 'EXCEEDED'}]"
     )
     details.append(
         f"v0.1.0 overall: {overall_total} / {V010_OVERALL_LOC_CAP} LOC "
@@ -314,8 +346,14 @@ def gate_1_loc_budget(workspace_root: Path) -> GateResult:
     )
 
     status = "FAIL" if failed else "PASS"
-    summary = f"Week1={week1_total}/{WEEK1_TOTAL_LOC_CAP}, Overall={overall_total}/{V010_OVERALL_LOC_CAP}"
-    return GateResult("Gate 1", "Per-Crate Production LOC Budget", status, summary, details)
+    summary = (
+        f"Rust={week12_rust_total}/{WEEK12_RUST_LOC_CAP}, "
+        f"Worker={worker_loc}/{WORKER_PY_LOC_CAP}, "
+        f"Overall={overall_total}/{V010_OVERALL_LOC_CAP}"
+    )
+    return GateResult(
+        "Gate 1", "Per-Crate & Worker LOC Budget", status, summary, details
+    )
 
 
 def gate_2_zero_gpl(workspace_root: Path) -> Tuple[GateResult, Optional[Path]]:
@@ -542,15 +580,29 @@ def find_cargo_warning_lines(stdout: str, stderr: str) -> List[str]:
     return warnings
 
 
+def _env_with_rustflags(extra_flags: List[str]) -> Dict[str, str]:
+    env = os.environ.copy()
+    existing = env.get("RUSTFLAGS", "").strip()
+    parts = [existing] if existing else []
+    for flag in extra_flags:
+        if flag not in existing:
+            parts.append(flag)
+    env["RUSTFLAGS"] = " ".join(parts).strip()
+    return env
+
+
 def gate_5_workspace_tests(workspace_root: Path) -> GateResult:
-    """Gate 5: Workspace Format, Clippy & Tests (full parity with GitHub Actions)."""
-    test_env = os.environ.copy()
-    existing_rustflags = test_env.get("RUSTFLAGS", "").strip()
-    if "-D warnings" not in existing_rustflags:
-        test_env["RUSTFLAGS"] = f"{existing_rustflags} -D warnings".strip()
+    """Gate 5: Workspace Format, Unused Deps, Clippy & Tests (zero warnings)."""
+    unused_deps_env = _env_with_rustflags(["-D warnings", "-D unused-crate-dependencies"])
+    test_env = _env_with_rustflags(["-D warnings"])
 
     checks: List[Tuple[str, List[str], Optional[Dict[str, str]]]] = [
         ("cargo fmt", ["cargo", "fmt", "--all", "--", "--check"], None),
+        (
+            "cargo check (unused-deps)",
+            ["cargo", "check", "--workspace", "--all-targets"],
+            unused_deps_env,
+        ),
         (
             "cargo clippy",
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
@@ -574,7 +626,7 @@ def gate_5_workspace_tests(workspace_root: Path) -> GateResult:
                     for line in (stdout + "\n" + stderr).splitlines()
                     if "test result:" in line
                 ]
-                details.extend(result_lines[-10:])
+                details.extend(result_lines[-12:])
             continue
 
         if rc != 0:
@@ -599,18 +651,99 @@ def gate_5_workspace_tests(workspace_root: Path) -> GateResult:
     if not failures:
         return GateResult(
             "Gate 5",
-            "Workspace Format, Clippy & Tests",
+            "Workspace Format, Unused Deps, Clippy & Tests",
             "PASS",
-            "fmt, clippy, and cargo test passed (0 warnings)",
+            "fmt, unused-deps, clippy, and cargo test passed (0 warnings)",
             details,
         )
 
     return GateResult(
         "Gate 5",
-        "Workspace Format, Clippy & Tests",
+        "Workspace Format, Unused Deps, Clippy & Tests",
         "FAIL",
         f"Failed: {', '.join(failures)}",
         details[-30:],
+    )
+
+
+def gate_6_blender_worker(workspace_root: Path) -> GateResult:
+    """Gate 6: Week 2 Blender Worker Self-Check & Unit Tests."""
+    details: List[str] = []
+    failures: List[str] = []
+
+    worker_py = workspace_root / WORKER_PY_REL_PATH
+    if not worker_py.is_file():
+        return GateResult(
+            "Gate 6",
+            "Week 2 Blender Worker & Self-Check",
+            "FAIL",
+            f"Missing {WORKER_PY_REL_PATH.as_posix()}",
+            [f"Expected worker script at {worker_py}"],
+        )
+
+    # 1. Worker --self-check
+    rc_sc, sc_out, sc_err = run_cmd(
+        [sys.executable, str(worker_py), "--self-check"], cwd=workspace_root
+    )
+    if rc_sc != 0:
+        failures.append(f"--self-check (exit {rc_sc})")
+        details.append(f"--self-check: FAIL (exit {rc_sc})")
+        if sc_err.strip() or sc_out.strip():
+            details.append(f"  {(sc_err or sc_out).strip()[:400]}")
+    else:
+        try:
+            payload = json.loads(sc_out)
+        except json.JSONDecodeError as exc:
+            failures.append("--self-check invalid JSON")
+            details.append(f"--self-check: FAIL (invalid JSON: {exc})")
+        else:
+            ok_val = payload.get("ok")
+            proto = payload.get("protocol")
+            backend = payload.get("backend")
+            if ok_val is True and proto == "formax-ipc-v1":
+                details.append(
+                    f"--self-check: PASS (protocol={proto}, backend={backend})"
+                )
+            else:
+                failures.append("--self-check contract mismatch")
+                details.append(
+                    f"--self-check: FAIL (ok={ok_val!r}, protocol={proto!r})"
+                )
+
+    # 2. Python unittest suite in workers/
+    rc_ut, ut_out, ut_err = run_cmd(
+        [sys.executable, "-m", "unittest", "discover", "-s", "workers", "-p", "test_*.py", "-v"],
+        cwd=workspace_root,
+    )
+    combined = (ut_out + "\n" + ut_err).strip()
+    summary_line = ""
+    for line in combined.splitlines():
+        if line.startswith("Ran "):
+            summary_line = line.strip()
+    if rc_ut == 0:
+        details.append(f"unittest workers: PASS ({summary_line or 'OK'})")
+    else:
+        failures.append(f"unittest workers (exit {rc_ut})")
+        details.append(f"unittest workers: FAIL (exit {rc_ut})")
+        for line in combined.splitlines()[-12:]:
+            if line.strip():
+                details.append(f"  {line.rstrip()}")
+
+    if not failures:
+        return GateResult(
+            "Gate 6",
+            "Week 2 Blender Worker & Self-Check",
+            "PASS",
+            f"self-check ok (formax-ipc-v1), {summary_line or 'unittest OK'}",
+            details,
+        )
+
+    return GateResult(
+        "Gate 6",
+        "Week 2 Blender Worker & Self-Check",
+        "FAIL",
+        f"Failed: {', '.join(failures)}",
+        details[-25:],
     )
 
 
@@ -627,7 +760,7 @@ def print_report(results: List[GateResult]) -> None:
     )
     sep = "-" * len(header)
 
-    print("\nFormaX Week 1 RFC v4.0 CI Gate Report")
+    print("\nFormaX Week 1-2 RFC v4.0 CI Gate Report")
     print(sep)
     print(header)
     print(sep)
@@ -648,7 +781,7 @@ def print_report(results: List[GateResult]) -> None:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run FormaX Week 1 RFC v4.0 CI gates."
+        description="Run FormaX Week 1-2 RFC v4.0 CI gates (Gates 1-6)."
     )
     parser.add_argument(
         "--skip-mcp-bin",
@@ -670,7 +803,7 @@ def main(argv: List[str]) -> int:
 
     results: List[GateResult] = []
 
-    # Gate 1: Per-Crate Production LOC Budget
+    # Gate 1: Per-Crate & Worker Production LOC Budget
     results.append(gate_1_loc_budget(workspace_root))
 
     # Gate 2: Zero-GPL Dependency Tree Blocker
@@ -722,8 +855,11 @@ def main(argv: List[str]) -> int:
             results.append(gate_3_mcp_token_cost(workspace_root, mcp_bin))
             results.append(gate_4_gemini_compat_and_determinism(workspace_root, mcp_bin))
 
-    # Gate 5: Workspace Format, Clippy & Tests
+    # Gate 5: Workspace Format, Unused Deps, Clippy & Tests
     results.append(gate_5_workspace_tests(workspace_root))
+
+    # Gate 6: Week 2 Blender Worker Self-Check & Unit Tests
+    results.append(gate_6_blender_worker(workspace_root))
 
     print_report(results)
 

@@ -645,3 +645,192 @@ fn test_hero_crops_detects_real_clip_and_preserves_png_readonly() {
 
     let _ = fs::remove_dir_all(&out_dir);
 }
+
+fn mock_worker_server() -> McpServer {
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/blender_worker.py");
+    let exec = formax_ipc::BlenderTier2Executor::for_mock_python(
+        py,
+        script,
+        std::time::Duration::from_secs(15),
+    );
+    McpServer::with_tier2(formax_mcp::Tier2Backend::Blender(Box::new(exec)))
+}
+
+#[test]
+fn test_week2_e2e_promote_addshader_blend_and_degraded_glb() {
+    let mut server = mock_worker_server();
+    let out_dir = unique_tmp_dir("week2_e2e_a");
+
+    // 1. Layer A cube
+    let a1 = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-w2-a1",
+                    "ops": [{"layer": "A", "handle": "cube1", "pipe": "cube(1.0)"}]
+                }
+            }
+        }),
+    );
+    assert_eq!(a1["result"]["isError"], false);
+
+    // 2. Layer B promote + AddShader + pure Layer B detail object -> real worker run_g0 + commit
+    let a2 = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-w2-a2",
+                    "ops": [
+                        {
+                            "layer": "B",
+                            "handle": "cube1",
+                            "op": "promote",
+                            "nodes": [{"id": "add", "type": "AddShader", "inputs": {}}],
+                            "output": "add"
+                        },
+                        {
+                            "layer": "B",
+                            "handle": "bpy_detail",
+                            "op": "create"
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(a2["result"]["isError"], false, "apply failed: {a2}");
+    let a2_body: Value =
+        serde_json::from_str(a2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(a2_body["status"], "committed");
+    assert_eq!(a2_body["rolled_back"], false);
+    assert!(a2_body["promoted_handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "cube1"));
+
+    // 3. scene_export(format="blend") succeeds and writes BLENDER-v503 file
+    let blend_path = out_dir.join("scene.blend");
+    let exp_blend = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "blend", "output_path": blend_path.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(
+        exp_blend["result"]["isError"], false,
+        "blend export failed: {exp_blend}"
+    );
+    let blend_json: Value =
+        serde_json::from_str(exp_blend["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(blend_json["status"], "pass");
+    assert_eq!(blend_json["exit_code"], 0);
+    assert_eq!(blend_json["format"], "blend");
+    assert!(blend_json["bytes_written"].as_u64().unwrap() > 0);
+    let blend_bytes = fs::read(&blend_path).unwrap();
+    assert!(
+        blend_bytes.starts_with(b"BLENDER-v503"),
+        "expected BLENDER-v503 header, got {:?}",
+        &blend_bytes[..blend_bytes.len().min(16)]
+    );
+
+    // 4. scene_export(format="glb") reports degraded + AddShader + omitted Tier-2 geometry
+    let glb_path = out_dir.join("scene.glb");
+    let exp_glb = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "glb", "output_path": glb_path.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_glb["result"]["isError"], true);
+    let glb_json: Value =
+        serde_json::from_str(exp_glb["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(glb_json["status"], "degraded");
+    assert_eq!(glb_json["exit_code"], 3);
+    let reasons: Vec<&str> = glb_json["degraded_reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"AddShader_flattened_for_glb_export"));
+    assert!(reasons.contains(&"tier2_bpy_geometry_omitted_in_glb"));
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_week2_e2e_worker_g0_unapplied_scale_rolls_back_atomically() {
+    let mut server = mock_worker_server();
+
+    // Seed and promote cube1 into the worker cleanly
+    let seed = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-w2-b1",
+                    "ops": [
+                        {"layer": "A", "handle": "cube1", "pipe": "cube(1.0)"},
+                        {"layer": "B", "handle": "cube1", "op": "promote"}
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(seed["result"]["isError"], false, "seed failed: {seed}");
+    let snap_before = server.store().snapshot();
+
+    // Apply Layer B op introducing unapplied_scale -> worker run_g0 fails -> atomic rollback
+    let bad = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-w2-b2",
+                    "ops": [{
+                        "layer": "B",
+                        "handle": "cube1",
+                        "op": "transform",
+                        "params": {"scale": [2.0, 1.0, 1.0]}
+                    }]
+                }
+            }
+        }),
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    let bad_body: Value =
+        serde_json::from_str(bad["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_body["rolled_back"], true);
+    let violations = bad_body["g0_violations"].as_array().unwrap();
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.to_string().contains("unapplied_scale")),
+        "expected unapplied_scale in g0_violations, got {violations:?}"
+    );
+    assert_eq!(
+        server.store().snapshot(),
+        snap_before,
+        "IR state must remain unchanged after worker G0 rollback"
+    );
+}

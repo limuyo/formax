@@ -1,8 +1,9 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use formax_ipc::BlenderTier2Executor;
 use formax_ir::{
-    scene_inspect_json, ApplyRequest, EvaluatedGeometry, InspectRequest, LayerAEvaluator,
-    NoopTier2Executor, SceneStore,
+    scene_inspect_json, ApplyRequest, EvaluatedGeometry, G0Violation, InspectRequest,
+    LayerAEvaluator, LayerBOp, NoopTier2Executor, Owner, SceneState, SceneStore, Tier2Executor,
 };
 use formax_jolteon::{
     evaluate_oracle, render_contact_6up, render_hero_crops, render_single, CameraView,
@@ -12,10 +13,110 @@ use formax_prim::{eval_pipe, MeshData};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use std::{env, fmt, fs};
 
 use crate::schema::IR_GUIDE_MD;
+
+pub enum Tier2Backend {
+    Noop(NoopTier2Executor),
+    Blender(Box<BlenderTier2Executor>),
+}
+
+impl Default for Tier2Backend {
+    fn default() -> Self {
+        Self::noop()
+    }
+}
+
+impl fmt::Debug for Tier2Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Noop(_) => "Tier2Backend::Noop",
+            Self::Blender(_) => "Tier2Backend::Blender(..)",
+        })
+    }
+}
+
+impl Tier2Backend {
+    pub fn noop() -> Self {
+        Self::Noop(NoopTier2Executor)
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let get = |k, d: &str| {
+            env::var(k)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| d.into())
+        };
+        let mode = get("FORMAX_WORKER_MODE", "noop")
+            .trim()
+            .to_ascii_lowercase();
+        let ms: u64 = get("FORMAX_IPC_TIMEOUT_MS", "30000")
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid FORMAX_IPC_TIMEOUT_MS: {e}"))?;
+        let (t, s) = (
+            Duration::from_millis(ms),
+            get("FORMAX_WORKER_SCRIPT", "workers/blender_worker.py"),
+        );
+        let py_def = if cfg!(windows) { "python" } else { "python3" };
+        match mode.as_str() {
+            "noop" => Ok(Self::noop()),
+            "mock" => Ok(Self::Blender(Box::new(
+                BlenderTier2Executor::for_mock_python(get("FORMAX_PYTHON_BIN", py_def), s, t),
+            ))),
+            "blender" => Ok(Self::Blender(Box::new(BlenderTier2Executor::for_blender(
+                get("FORMAX_BLENDER_BIN", "blender"),
+                s,
+                t,
+            )))),
+            other => Err(format!("unsupported FORMAX_WORKER_MODE '{other}'")),
+        }
+    }
+
+    pub fn export_blend(&mut self, path: &Path) -> Result<usize, String> {
+        match self {
+            Self::Noop(_) => Err("blend export requires a blender or mock Tier-2 worker".into()),
+            Self::Blender(e) => e
+                .export_blend(path)
+                .map(|r| r.bytes_written)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+macro_rules! fwd_t2 {
+    ($($fn:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
+        $(fn $fn(&mut self, $($a: $t),*) -> $r {
+            match self { Self::Noop(e) => e.$fn($($a),*), Self::Blender(e) => e.$fn($($a),*) }
+        })*
+    };
+}
+
+impl Tier2Executor for Tier2Backend {
+    fwd_t2! {
+        import_frozen_glb(tx: &str, h: &str, glb: &[u8]) -> Result<(), String>;
+        apply_layer_b(tx: &str, op: &LayerBOp) -> Result<Vec<String>, String>;
+        commit(tx: &str) -> Result<(), String>;
+        rollback(tx: &str) -> Result<(), String>;
+    }
+    fn run_g0(&mut self, tx: &str, state: &SceneState) -> Result<Vec<G0Violation>, String> {
+        let Self::Blender(e) = self else {
+            return Ok(vec![]);
+        };
+        let mut f = state.clone();
+        Arc::make_mut(&mut f.objects).retain(|_, o| o.owner == Owner::Tier2Bpy);
+        if f.objects.is_empty() {
+            Ok(vec![])
+        } else {
+            e.run_g0(tx, &f)
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -65,8 +166,7 @@ fn export_fail(format: &str, path: &str, err: impl Into<String>) -> CallToolResu
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, String> {
-    let v = if args.is_null() { json!({}) } else { args };
-    serde_json::from_value(v).map_err(|e| e.to_string())
+    serde_json::from_value(if args.is_null() { json!({}) } else { args }).map_err(|e| e.to_string())
 }
 
 pub struct PrimLayerAEvaluator;
@@ -82,16 +182,25 @@ impl LayerAEvaluator for PrimLayerAEvaluator {
 }
 
 pub fn call_tool(store: &mut SceneStore, name: &str, args: Value) -> CallToolResult {
+    call_tool_with_tier2(store, &mut Tier2Backend::noop(), name, args)
+}
+
+pub fn call_tool_with_tier2(
+    store: &mut SceneStore,
+    tier2: &mut Tier2Backend,
+    name: &str,
+    args: Value,
+) -> CallToolResult {
     match name {
-        "scene_apply" => handle_apply(store, args),
+        "scene_apply" => handle_apply(store, tier2, args),
         "scene_inspect" => handle_inspect(store, args),
         "scene_render" => handle_render(store, args),
-        "scene_export" => handle_export(store, args),
+        "scene_export" => handle_export_with_tier2(store, tier2, args),
         other => err_json(format!("unknown tool '{other}'")),
     }
 }
 
-fn handle_apply(store: &mut SceneStore, args: Value) -> CallToolResult {
+fn handle_apply(store: &mut SceneStore, tier2: &mut Tier2Backend, args: Value) -> CallToolResult {
     let req: ApplyRequest = match serde_json::from_value(args) {
         Ok(r) => r,
         Err(e) => {
@@ -100,7 +209,7 @@ fn handle_apply(store: &mut SceneStore, args: Value) -> CallToolResult {
             )
         }
     };
-    let resp = store.apply_batch(req, &PrimLayerAEvaluator, &mut NoopTier2Executor);
+    let resp = store.apply_batch(req, &PrimLayerAEvaluator, tier2);
     let is_error = resp.rolled_back || resp.status != "committed";
     CallToolResult::text(
         serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
@@ -113,48 +222,31 @@ fn handle_inspect(store: &SceneStore, args: Value) -> CallToolResult {
         Ok(r) => r,
         Err(e) => return err_json(e),
     };
-    if req.mode == "schema" {
-        CallToolResult::text_ok(IR_GUIDE_MD.to_string())
+    let text = if req.mode == "schema" {
+        IR_GUIDE_MD.to_string()
     } else {
-        CallToolResult::text_ok(scene_inspect_json(store.state(), &req))
-    }
+        scene_inspect_json(store.state(), &req)
+    };
+    CallToolResult::text_ok(text)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RenderArgs {
-    mode: String,
+    mode: Option<String>,
     focus_handles: Vec<String>,
     check_anchors: bool,
-    include_image_content: bool,
+    include_image_content: Option<bool>,
     output_dir: Option<String>,
-    width: u32,
-    height: u32,
-}
-
-impl Default for RenderArgs {
-    fn default() -> Self {
-        Self {
-            mode: "single".into(),
-            focus_handles: Vec::new(),
-            check_anchors: false,
-            include_image_content: true,
-            output_dir: None,
-            width: 512,
-            height: 512,
-        }
-    }
+    width: Option<u32>,
+    height: Option<u32>,
 }
 
 fn color_for_handle(handle: &str) -> [u8; 3] {
     let h = handle
         .bytes()
         .fold(2166136261u32, |a, b| (a ^ b as u32).wrapping_mul(16777619));
-    [
-        80 + ((h & 0xFF) as u8 % 140),
-        80 + (((h >> 8) & 0xFF) as u8 % 140),
-        80 + (((h >> 16) & 0xFF) as u8 % 140),
-    ]
+    [0, 8, 16].map(|s| 80 + (((h >> s) & 0xFF) as u8 % 140))
 }
 
 fn collect_tier2_features(store: &SceneStore) -> Vec<String> {
@@ -169,28 +261,27 @@ fn collect_tier2_features(store: &SceneStore) -> Vec<String> {
 }
 
 fn eval_scene_metrics(bounds: &[SceneObjectBounds], w: u32, h: u32) -> FrameMetrics {
-    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for b in bounds {
         for i in 0..3 {
-            min[i] = min[i].min(b.aabb[0][i]);
-            max[i] = max[i].max(b.aabb[1][i]);
+            lo[i] = lo[i].min(b.aabb[0][i]);
+            hi[i] = hi[i].max(b.aabb[1][i]);
         }
     }
-    let (c, r) = if bounds.is_empty() {
-        ([0.0; 3], 1.0)
+    let (c, d) = if bounds.is_empty() {
+        ([0.0; 3], 3.1)
     } else {
-        let c = [0, 1, 2].map(|i| (min[i] + max[i]) * 0.5);
-        let d = [0, 1, 2].map(|i| max[i] - min[i]);
-        let rad = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(0.2) * 0.5;
-        (c, rad)
+        let (c, s) = (
+            [0, 1, 2].map(|i| (lo[i] + hi[i]) * 0.5),
+            [0, 1, 2].map(|i| hi[i] - lo[i]),
+        );
+        (
+            c,
+            (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(0.2) * 1.55,
+        )
     };
-    let dist = r * 3.1;
-    let cam = CameraView::perspective(
-        [c[0] + dist * 0.65, c[1] - dist * 0.65, c[2] + dist * 0.50],
-        c,
-        [0.0, 0.0, 1.0],
-        45.0,
-    );
+    let eye = [c[0] + d * 0.65, c[1] - d * 0.65, c[2] + d * 0.50];
+    let cam = CameraView::perspective(eye, c, [0.0, 0.0, 1.0], 45.0);
     let fb = SoftwareEvalBackend::render_view(bounds, &cam, w.max(1), h.max(1));
     FrameMetrics::from_framebuffer(&fb, bounds)
 }
@@ -198,59 +289,41 @@ fn eval_scene_metrics(bounds: &[SceneObjectBounds], w: u32, h: u32) -> FrameMetr
 type RenderTuple = (PathBuf, u32, u32, u64, u64, FrameMetrics, Vec<String>);
 
 fn run_render(
+    mode: &str,
     req: &RenderArgs,
     bounds: &[SceneObjectBounds],
     dir: &Path,
     tx: u64,
 ) -> Result<RenderTuple, String> {
-    match req.mode.as_str() {
-        "single" => {
-            let p = dir.join(format!("single_tx{tx}.png"));
-            let a = render_single(bounds, req.width, req.height, &p).map_err(|e| e.to_string())?;
-            Ok((
-                a.path,
-                a.width,
-                a.height,
-                a.render_ms,
-                0,
-                a.metrics,
-                Vec::new(),
-            ))
-        }
-        "contact_6up" => {
-            let p = dir.join(format!("contact_6up_tx{tx}.png"));
-            let a = render_contact_6up(bounds, &p).map_err(|e| e.to_string())?;
-            Ok((
-                a.path,
-                a.width,
-                a.height,
-                a.render_ms,
-                0,
-                a.metrics,
-                Vec::new(),
-            ))
-        }
+    let (w, h, p) = (
+        req.width.unwrap_or(512),
+        req.height.unwrap_or(512),
+        dir.join(format!("{mode}_tx{tx}.png")),
+    );
+    let a = match mode {
+        "single" => render_single(bounds, w, h, &p).map_err(|e| e.to_string())?,
+        "contact_6up" => render_contact_6up(bounds, &p).map_err(|e| e.to_string())?,
         "hero_crops" => {
             if req.focus_handles.is_empty() {
                 return Err("hero_crops requires non-empty focus_handles".into());
             }
-            let p = dir.join(format!("hero_crops_tx{tx}.png"));
             let a = render_hero_crops(bounds, &req.focus_handles, &p)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "no hero crops generated".to_string())?;
-            let metrics = eval_scene_metrics(bounds, req.width, req.height);
-            Ok((
+            let ms = a.hero_crops_ms;
+            return Ok((
                 a.path,
                 a.width,
                 a.height,
-                a.hero_crops_ms,
-                a.hero_crops_ms,
-                metrics,
+                ms,
+                ms,
+                eval_scene_metrics(bounds, w, h),
                 a.handles,
-            ))
+            ));
         }
-        other => Err(format!("unsupported render mode '{other}'")),
-    }
+        other => return Err(format!("unsupported render mode '{other}'")),
+    };
+    Ok((a.path, a.width, a.height, a.render_ms, 0, a.metrics, vec![]))
 }
 
 /// Strictly read-only: takes `&SceneStore` so it can never mutate or roll back IR.
@@ -259,12 +332,13 @@ pub fn handle_render(store: &SceneStore, args: Value) -> CallToolResult {
         Ok(r) => r,
         Err(e) => return err_json(e),
     };
+    let mode = req.mode.as_deref().unwrap_or("single");
     let out_dir = req
         .output_dir
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("formax-mcp-renders"));
+        .unwrap_or_else(|| env::temp_dir().join("formax-mcp-renders"));
     if let Err(e) = fs::create_dir_all(&out_dir) {
         return err_json(e.to_string());
     }
@@ -279,16 +353,15 @@ pub fn handle_render(store: &SceneStore, args: Value) -> CallToolResult {
         })
         .collect();
     let (path, w, h, render_ms, hero_crops_ms, metrics, handles) =
-        match run_render(&req, &bounds, &out_dir, store.state().tx_seq) {
+        match run_render(mode, &req, &bounds, &out_dir, store.state().tx_seq) {
             Ok(t) => t,
             Err(e) => return err_json(e),
         };
     let tier2_features = collect_tier2_features(store);
     let oracle = evaluate_oracle(&metrics, &tier2_features);
     let payload = json!({
-        "mode": req.mode, "image_path": path.to_string_lossy(),
-        "width": w, "height": h, "render_ms": render_ms,
-        "hero_crops_ms": hero_crops_ms, "oracle": oracle,
+        "mode": mode, "image_path": path.to_string_lossy(), "width": w, "height": h,
+        "render_ms": render_ms, "hero_crops_ms": hero_crops_ms, "oracle": oracle,
         "oracle_compact": oracle.to_compact_text(), "tier2_features": tier2_features,
         "check_anchors": req.check_anchors,
         "anchor_count": store.state().manifest.regression_anchors.len(), "handles": handles,
@@ -296,7 +369,7 @@ pub fn handle_render(store: &SceneStore, args: Value) -> CallToolResult {
     let mut content = vec![ToolContent::Text {
         text: payload.to_string(),
     }];
-    if req.include_image_content {
+    if req.include_image_content.unwrap_or(true) {
         match fs::read(&path) {
             Ok(b) => content.push(ToolContent::Image {
                 data: BASE64.encode(b),
@@ -311,27 +384,18 @@ pub fn handle_render(store: &SceneStore, args: Value) -> CallToolResult {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ExportArgs {
-    format: String,
+    format: Option<String>,
     output_path: String,
-}
-
-impl Default for ExportArgs {
-    fn default() -> Self {
-        Self {
-            format: "glb".into(),
-            output_path: String::new(),
-        }
-    }
 }
 
 fn write_scene_glb(store: &SceneStore, out_path: &Path) -> Result<(usize, usize, usize), String> {
     let mut combined = MeshData {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        indices: Vec::new(),
+        positions: vec![],
+        normals: vec![],
+        indices: vec![],
     };
     let (mut count, mut omitted) = (0usize, 0usize);
     for obj in store.state().objects.values() {
@@ -357,19 +421,42 @@ fn write_scene_glb(store: &SceneStore, out_path: &Path) -> Result<(usize, usize,
 }
 
 pub fn handle_export(store: &SceneStore, args: Value) -> CallToolResult {
+    handle_export_with_tier2(store, &mut Tier2Backend::noop(), args)
+}
+
+pub fn handle_export_with_tier2(
+    store: &SceneStore,
+    tier2: &mut Tier2Backend,
+    args: Value,
+) -> CallToolResult {
     let req: ExportArgs = match parse_args(args) {
         Ok(r) => r,
         Err(e) => return export_fail("unknown", "", e),
     };
-    if !req.format.eq_ignore_ascii_case("glb") {
+    let fmt = req.format.as_deref().unwrap_or("glb");
+    let is_blend = fmt.eq_ignore_ascii_case("blend");
+    if !is_blend && !fmt.eq_ignore_ascii_case("glb") {
         return export_fail(
-            &req.format,
+            fmt,
             &req.output_path,
-            format!("unsupported export format '{}'", req.format),
+            format!("unsupported export format '{fmt}'"),
         );
     }
+    let fmt_name = if is_blend { "blend" } else { "glb" };
     if req.output_path.trim().is_empty() {
-        return export_fail("glb", "", "output_path is required");
+        return export_fail(fmt_name, "", "output_path is required");
+    }
+    if is_blend {
+        return match tier2.export_blend(Path::new(&req.output_path)) {
+            Ok(bytes_written) => CallToolResult::text_ok(
+                json!({
+                    "status": "pass", "exit_code": 0, "format": "blend",
+                    "output_path": req.output_path, "bytes_written": bytes_written,
+                })
+                .to_string(),
+            ),
+            Err(e) => export_fail("blend", &req.output_path, e),
+        };
     }
     let (bytes_written, mesh_count, omitted_count) =
         match write_scene_glb(store, Path::new(&req.output_path)) {

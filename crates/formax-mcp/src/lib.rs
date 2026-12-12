@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-use crate::handlers::call_tool;
+use crate::handlers::call_tool_with_tier2;
+pub use crate::handlers::Tier2Backend;
 use crate::schema::{resource_list, tool_definitions, IR_GUIDE_MD, IR_GUIDE_MIME, IR_GUIDE_URI};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -38,44 +39,54 @@ pub struct JsonRpcResponse {
 }
 
 impl JsonRpcResponse {
-    fn ok(id: Value, result: Value) -> Self {
+    fn make(id: Value, result: Option<Value>, error: Option<JsonRpcError>) -> Self {
         Self {
             jsonrpc: "2.0".into(),
             id,
-            result: Some(result),
-            error: None,
+            result,
+            error,
         }
     }
-
-    fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
-        Self {
-            jsonrpc: "2.0".into(),
+    fn ok(id: Value, result: Value) -> Self {
+        Self::make(id, Some(result), None)
+    }
+    fn err(id: Value, code: i32, msg: impl Into<String>) -> Self {
+        Self::make(
             id,
-            result: None,
-            error: Some(JsonRpcError {
+            None,
+            Some(JsonRpcError {
                 code,
-                message: message.into(),
+                message: msg.into(),
             }),
-        }
+        )
     }
 }
 
 #[derive(Debug, Default)]
 pub struct McpServer {
     store: SceneStore,
+    tier2: Tier2Backend,
 }
 
 impl McpServer {
     pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn from_env() -> Result<Self, String> {
+        Ok(Self::with_tier2(Tier2Backend::from_env()?))
+    }
+    pub fn with_store(store: SceneStore) -> Self {
         Self {
-            store: SceneStore::default(),
+            store,
+            tier2: Tier2Backend::noop(),
         }
     }
-
-    pub fn with_store(store: SceneStore) -> Self {
-        Self { store }
+    pub fn with_tier2(tier2: Tier2Backend) -> Self {
+        Self {
+            store: SceneStore::default(),
+            tier2,
+        }
     }
-
     pub fn store(&self) -> &SceneStore {
         &self.store
     }
@@ -103,7 +114,7 @@ impl McpServer {
                     return Some(JsonRpcResponse::err(id, -32602, "missing params.name"));
                 };
                 let args = req.params.get("arguments").cloned().unwrap_or(Value::Null);
-                let result = call_tool(&mut self.store, name, args);
+                let result = call_tool_with_tier2(&mut self.store, &mut self.tier2, name, args);
                 JsonRpcResponse::ok(
                     id,
                     serde_json::to_value(result).unwrap_or_else(|_| json!({})),
@@ -115,13 +126,7 @@ impl McpServer {
                 if uri == IR_GUIDE_URI {
                     JsonRpcResponse::ok(
                         id,
-                        json!({
-                            "contents": [{
-                                "uri": IR_GUIDE_URI,
-                                "mimeType": IR_GUIDE_MIME,
-                                "text": IR_GUIDE_MD
-                            }]
-                        }),
+                        json!({ "contents": [{ "uri": IR_GUIDE_URI, "mimeType": IR_GUIDE_MIME, "text": IR_GUIDE_MD }] }),
                     )
                 } else {
                     JsonRpcResponse::err(id, -32602, format!("unknown resource uri '{uri}'"))
@@ -146,8 +151,7 @@ impl McpServer {
 
     pub fn run_stdio<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> io::Result<()> {
         for line in reader.lines() {
-            let line = line?;
-            if let Some(out) = self.handle_line(&line) {
+            if let Some(out) = self.handle_line(&line?) {
                 writeln!(writer, "{out}")?;
                 writer.flush()?;
             }

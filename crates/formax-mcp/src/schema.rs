@@ -1,6 +1,6 @@
 use formax_jolteon::oracle::count_ws_punct_tokens;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub const IR_GUIDE_URI: &str = "formax://guide/ir";
 pub const IR_GUIDE_NAME: &str = "FormaX Hybrid IR & NodeWrangler Guide";
@@ -13,7 +13,14 @@ pub const IR_GUIDE_MD: &str = "\
 - **Pipe DSL**: `box(w,d,h)`, `cube(s)`, `cyl(r,h,seg)`, `sphere(r,seg)`, `cone(r,h,seg)`, `plane(w,d)` | `bevel(amt)`, `translate(x,y,z)`, `scale(s|x,y,z)`, `rotate(rx,ry,rz)`.\n\
 - **manifest.json**: `schema_version`, `material_cap` (default 60), `lavapipe_safe`, `collections` (`single_primary`), `states`, `regression_anchors`.\n\
 - **NodeWrangler Socket Aliases**: `MixShader`/`ShaderNodeMixShader` (`Fac`->0, `Shader_1`->1, `Shader_2`->2); `AddShader`/`ShaderNodeAddShader` (`Shader_1`->0, `Shader_2`->1).\n\
-- **Tools**: `scene_apply`, `scene_inspect` (`summary`|`full`|`schema`), `scene_render` (read-only; Tier-2 defers to `advisory`), `scene_export` (GLB; exit 0=pass, 1=fail, 3=degraded with `isError=true`).\n";
+- **Tools**: `scene_apply`, `scene_inspect` (`summary`|`full`|`schema`), `scene_render` (read-only; Tier-2 defers to `advisory`), `scene_export` (`glb`|`blend`; exit 0=pass, 1=fail, 3=degraded with `isError=true`).\n";
+
+const TOOLS_JSON_RAW: &str = r#"[
+{"name":"scene_apply","description":"Apply Layer A/B scene tx","inputSchema":{"type":"object","required":["tx_id","ops"],"properties":{"tx_id":{"type":"string"},"state_layer":{"type":"string"},"ops":{"type":"array","items":{"type":"object"}},"gate":{"type":"object"}}}},
+{"name":"scene_inspect","description":"Inspect scene or schema","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["summary","full","schema"]},"state_layer":{"type":"string"},"summary_only":{"type":"boolean"},"top_k":{"type":"integer"}}}},
+{"name":"scene_render","description":"Read-only render and oracle","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["single","contact_6up","hero_crops"]},"focus_handles":{"type":"array","items":{"type":"string"}},"check_anchors":{"type":"boolean"},"include_image_content":{"type":"boolean"},"output_dir":{"type":"string"}}}},
+{"name":"scene_export","description":"Export scene to GLB or blend","inputSchema":{"type":"object","required":["output_path"],"properties":{"format":{"type":"string","enum":["glb","blend"]},"output_path":{"type":"string"}}}}
+]"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceDescriptor {
@@ -51,50 +58,7 @@ pub fn resource_list() -> Vec<ResourceDescriptor> {
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "scene_apply", "description": "Apply Layer A/B scene tx",
-            "inputSchema": {
-                "type": "object", "required": ["tx_id", "ops"],
-                "properties": {
-                    "tx_id": {"type": "string"}, "state_layer": {"type": "string"},
-                    "ops": {"type": "array", "items": {"type": "object"}}, "gate": {"type": "object"}
-                }
-            }
-        }),
-        json!({
-            "name": "scene_inspect", "description": "Inspect scene or schema",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": {"type": "string", "enum": ["summary", "full", "schema"]},
-                    "state_layer": {"type": "string"},
-                    "summary_only": {"type": "boolean"}, "top_k": {"type": "integer"}
-                }
-            }
-        }),
-        json!({
-            "name": "scene_render", "description": "Read-only render and oracle",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": {"type": "string", "enum": ["single", "contact_6up", "hero_crops"]},
-                    "focus_handles": {"type": "array", "items": {"type": "string"}},
-                    "check_anchors": {"type": "boolean"},
-                    "include_image_content": {"type": "boolean"}, "output_dir": {"type": "string"}
-                }
-            }
-        }),
-        json!({
-            "name": "scene_export", "description": "Export scene to GLB",
-            "inputSchema": {
-                "type": "object", "required": ["output_path"],
-                "properties": {
-                    "format": {"type": "string", "enum": ["glb"]}, "output_path": {"type": "string"}
-                }
-            }
-        }),
-    ]
+    serde_json::from_str(TOOLS_JSON_RAW).unwrap_or_default()
 }
 
 pub fn dump_tools_json() -> String {
@@ -114,16 +78,11 @@ fn check_gemini_node(node: &Value, path: &str, errors: &mut Vec<String>) {
         }
     }
     match map.get("type").and_then(Value::as_str) {
-        Some(ty) if ALLOWED.contains(&ty) => {
-            if ty == "array" {
-                match map.get("items") {
-                    Some(it) if it.is_object() => {
-                        check_gemini_node(it, &format!("{path}.items"), errors)
-                    }
-                    _ => errors.push(format!("{path}: array schema must define object 'items'")),
-                }
-            }
-        }
+        Some("array") => match map.get("items").filter(|v| v.is_object()) {
+            Some(it) => check_gemini_node(it, &format!("{path}.items"), errors),
+            None => errors.push(format!("{path}: array schema must define object 'items'")),
+        },
+        Some(ty) if ALLOWED.contains(&ty) => {}
         Some(ty) => errors.push(format!("{path}: unsupported type '{ty}'")),
         None => errors.push(format!("{path}: missing 'type'")),
     }
@@ -140,14 +99,11 @@ pub fn validate_gemini_compat() -> SchemaCompatReport {
     if tools.len() != 4 {
         errors.push(format!("expected 4 tools, found {}", tools.len()));
     }
-    for (idx, tool) in tools.iter().enumerate() {
-        let name = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        match tool.get("inputSchema") {
-            Some(s) => check_gemini_node(s, &format!("tools[{idx}]({name})"), &mut errors),
-            None => errors.push(format!("tools[{idx}]({name}): missing inputSchema")),
+    for (i, t) in tools.iter().enumerate() {
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("unknown");
+        match t.get("inputSchema") {
+            Some(s) => check_gemini_node(s, &format!("tools[{i}]({name})"), &mut errors),
+            None => errors.push(format!("tools[{i}]({name}): missing inputSchema")),
         }
     }
     let deterministic = dump_tools_json() == dump_tools_json();
@@ -166,8 +122,7 @@ pub fn validate_gemini_compat() -> SchemaCompatReport {
 
 pub fn measure_tool_cost() -> ToolCostReport {
     let json = dump_tools_json();
-    let chars = json.len();
-    let word_punct_tokens = count_ws_punct_tokens(&json);
+    let (chars, word_punct_tokens) = (json.len(), count_ws_punct_tokens(&json));
     let char_div_4_tokens = chars.div_ceil(4);
     let estimated_tokens = word_punct_tokens.max(char_div_4_tokens);
     ToolCostReport {

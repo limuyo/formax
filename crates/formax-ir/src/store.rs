@@ -305,98 +305,101 @@ fn run_2pc(
     }
     let mut cache: BTreeMap<String, EvaluatedGeometry> = BTreeMap::new();
     for op in &req.ops {
-        let SceneOp::LayerA(op) = op else {
-            continue;
-        };
-        let (h, objs) = (&op.handle, Arc::make_mut(&mut draft.objects));
-        if op.op.as_deref() == Some("delete") {
-            if objs.remove(h).is_some_and(|r| r.owner == Owner::Tier2Bpy) {
-                t2.apply_layer_b(tx, &LayerBOp::delete(h))
-                    .map_err(|r| t2_err("delete", r))?;
-            }
-            continue;
-        }
-        let prev = objs.get(h);
-        if prev.is_some_and(|r| r.owner == Owner::Tier2Bpy) {
-            return Err(IrError::ImmutableTier2Handle { handle: h.clone() });
-        }
-        let pipe = op.pipe.as_deref().ok_or_else(|| IrError::InvalidOp {
-            reason: format!("'{h}' missing pipe"),
-        })?;
-        let geom = ev
-            .eval_pipe(pipe)
-            .map_err(|reason| IrError::LayerAEvalFailed {
-                handle: h.clone(),
-                reason,
-            })?;
-        let mut rec = prev
-            .map(|r| r.as_ref().clone())
-            .unwrap_or_else(|| ObjectRecord::new(h.clone(), Owner::Tier1Forma, layer.into()));
-        apply_meta!(rec, op, layer);
-        rec.pipe = Some(pipe.into());
-        rec.aabb = geom.aabb;
-        rec.refresh_tier2_features(&[]);
-        cache.insert(h.clone(), geom);
-        objs.insert(h.clone(), Arc::new(rec));
-    }
-    for op in &req.ops {
-        let SceneOp::LayerB(op) = op else {
-            continue;
-        };
-        let (h, objs) = (&op.handle, Arc::make_mut(&mut draft.objects));
-        if op.op == "delete" {
-            objs.remove(h);
-            t2.apply_layer_b(tx, op).map_err(|r| t2_err(&op.op, r))?;
-            continue;
-        }
-        if objs.get(h).is_some_and(|r| r.owner == Owner::Tier1Forma) {
-            let glb = match cache.get(h) {
-                Some(c) => c.glb_bytes.clone(),
-                None => {
-                    let p = objs.get(h).and_then(|r| r.pipe.as_deref()).ok_or_else(|| {
-                        IrError::InvalidOp {
-                            reason: format!("'{h}' has no pipe"),
-                        }
-                    })?;
-                    let f = ev
-                        .eval_pipe(p)
-                        .map_err(|reason| IrError::LayerAEvalFailed {
-                            handle: h.clone(),
-                            reason,
-                        })?;
-                    let b = f.glb_bytes.clone();
-                    cache.insert(h.clone(), f);
-                    b
+        match op {
+            SceneOp::LayerA(op) => {
+                let (h, objs) = (&op.handle, Arc::make_mut(&mut draft.objects));
+                if op.op.as_deref() == Some("delete") {
+                    cache.remove(h);
+                    promoted.retain(|p| p != h);
+                    if objs.remove(h).is_some_and(|r| r.owner == Owner::Tier2Bpy) {
+                        t2.apply_layer_b(tx, &LayerBOp::delete(h))
+                            .map_err(|r| t2_err("delete", r))?;
+                    }
+                    continue;
                 }
-            };
-            t2.import_frozen_glb(tx, h, &glb)
-                .map_err(|r| t2_err("import_frozen_glb", r))?;
-            if let Some(rec) = objs.get_mut(h) {
-                Arc::make_mut(rec).owner = Owner::Tier2Bpy;
+                let prev = objs.get(h);
+                if prev.is_some_and(|r| r.owner == Owner::Tier2Bpy) {
+                    return Err(IrError::ImmutableTier2Handle { handle: h.clone() });
+                }
+                let pipe = op.pipe.as_deref().ok_or_else(|| IrError::InvalidOp {
+                    reason: format!("'{h}' missing pipe"),
+                })?;
+                let geom = ev
+                    .eval_pipe(pipe)
+                    .map_err(|reason| IrError::LayerAEvalFailed {
+                        handle: h.clone(),
+                        reason,
+                    })?;
+                let mut rec = prev.map(|r| r.as_ref().clone()).unwrap_or_else(|| {
+                    ObjectRecord::new(h.clone(), Owner::Tier1Forma, layer.into())
+                });
+                apply_meta!(rec, op, layer);
+                rec.pipe = Some(pipe.into());
+                rec.aabb = geom.aabb;
+                rec.refresh_tier2_features(&[]);
+                cache.insert(h.clone(), geom);
+                objs.insert(h.clone(), Arc::new(rec));
             }
-            if !promoted.contains(h) {
-                promoted.push(h.clone());
+            SceneOp::LayerB(op) => {
+                let (h, objs) = (&op.handle, Arc::make_mut(&mut draft.objects));
+                if op.op == "delete" {
+                    cache.remove(h);
+                    promoted.retain(|p| p != h);
+                    objs.remove(h);
+                    t2.apply_layer_b(tx, op).map_err(|r| t2_err(&op.op, r))?;
+                    continue;
+                }
+                if objs.get(h).is_some_and(|r| r.owner == Owner::Tier1Forma) {
+                    let glb = match cache.get(h) {
+                        Some(c) => c.glb_bytes.clone(),
+                        None => {
+                            let p =
+                                objs.get(h).and_then(|r| r.pipe.as_deref()).ok_or_else(|| {
+                                    IrError::InvalidOp {
+                                        reason: format!("'{h}' has no pipe"),
+                                    }
+                                })?;
+                            let f =
+                                ev.eval_pipe(p)
+                                    .map_err(|reason| IrError::LayerAEvalFailed {
+                                        handle: h.clone(),
+                                        reason,
+                                    })?;
+                            let b = f.glb_bytes.clone();
+                            cache.insert(h.clone(), f);
+                            b
+                        }
+                    };
+                    t2.import_frozen_glb(tx, h, &glb)
+                        .map_err(|r| t2_err("import_frozen_glb", r))?;
+                    if let Some(rec) = objs.get_mut(h) {
+                        Arc::make_mut(rec).owner = Owner::Tier2Bpy;
+                    }
+                    if !promoted.contains(h) {
+                        promoted.push(h.clone());
+                    }
+                }
+                let mut extra = t2.apply_layer_b(tx, op).map_err(|r| t2_err(&op.op, r))?;
+                if op.op == "light_link" || !op.light_targets.is_empty() {
+                    extra.push("LightLinking".into());
+                }
+                let entry = objs.entry(h.clone()).or_insert_with(|| {
+                    Arc::new(ObjectRecord::new(h.clone(), Owner::Tier2Bpy, layer.into()))
+                });
+                let rec = Arc::make_mut(entry);
+                rec.owner = Owner::Tier2Bpy;
+                apply_meta!(rec, op, layer);
+                if let Some(mat) = &op.uber_mat {
+                    rec.uber_mat = Some(mat.clone());
+                }
+                rec.object_attrs
+                    .extend(op.object_attrs.iter().map(|(k, v)| (k.clone(), v.clone())));
+                if let Some(sg) = op.resolved_shader_graph() {
+                    rec.shader_graph = Some(sg);
+                }
+                rec.refresh_tier2_features(&extra);
             }
         }
-        let mut extra = t2.apply_layer_b(tx, op).map_err(|r| t2_err(&op.op, r))?;
-        if op.op == "light_link" || !op.light_targets.is_empty() {
-            extra.push("LightLinking".into());
-        }
-        let entry = objs.entry(h.clone()).or_insert_with(|| {
-            Arc::new(ObjectRecord::new(h.clone(), Owner::Tier2Bpy, layer.into()))
-        });
-        let rec = Arc::make_mut(entry);
-        rec.owner = Owner::Tier2Bpy;
-        apply_meta!(rec, op, layer);
-        if let Some(mat) = &op.uber_mat {
-            rec.uber_mat = Some(mat.clone());
-        }
-        rec.object_attrs
-            .extend(op.object_attrs.iter().map(|(k, v)| (k.clone(), v.clone())));
-        if let Some(sg) = op.resolved_shader_graph() {
-            rec.shader_graph = Some(sg);
-        }
-        rec.refresh_tier2_features(&extra);
     }
     let mut uber = BTreeSet::new();
     let mut custom = 0usize;

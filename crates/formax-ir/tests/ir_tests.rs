@@ -547,3 +547,188 @@ fn scene_inspect_summary_stays_under_1200_chars_and_is_deterministic() {
     let m_json = serde_json::to_string(&m).unwrap();
     assert!(m_json.find("ColA").unwrap() < m_json.find("ColB").unwrap());
 }
+
+#[test]
+fn scene_inspect_mode_full_overrides_default_summary_only() {
+    let mut store = SceneStore::new(sample_manifest()).unwrap();
+    let eval = MockEvaluator::ok();
+    let mut noop = NoopTier2Executor;
+    let resp = store.apply_batch(
+        ApplyRequest {
+            tx_id: "tx_inspect_full".into(),
+            state_layer: "Interior_Morning".into(),
+            ops: vec![SceneOp::LayerA(LayerAOp {
+                handle: "desk_lamp".into(),
+                op: None,
+                collection: Some("Room_Bedroom".into()),
+                geometry_class: Some(GeometryClass::SolidMesh),
+                expect_smooth_arc: Some(true),
+                uv_handedness: None,
+                support_mode: Some(SupportMode::Grounded),
+                pipe: Some("cyl(r=0.2,h=0.5,seg=24)".into()),
+            })],
+            gate: GateConfig::default(),
+        },
+        &eval,
+        &mut noop,
+    );
+    assert_eq!(resp.status, "committed");
+
+    // Deserializing {"mode": "full"} leaves summary_only at its default (true),
+    // yet scene_inspect MUST still return InspectFull.
+    let full_req: InspectRequest = serde_json::from_value(json!({"mode": "full"})).unwrap();
+    assert!(full_req.summary_only);
+    match store.inspect(&full_req) {
+        InspectResponse::Full(full) => {
+            assert_eq!(full.object_count, 1);
+            assert_eq!(full.objects.len(), 1);
+            assert_eq!(full.objects[0].handle, "desk_lamp");
+            assert_eq!(full.manifest.material_cap, 60);
+            assert!(!full.truncated);
+        }
+        InspectResponse::Summary(_) => panic!("expected full response for mode=full"),
+    }
+
+    // Default summary mode with summary_only: true still returns InspectSummary <= 1200 chars.
+    let sum_req: InspectRequest =
+        serde_json::from_value(json!({"mode": "summary", "summary_only": true})).unwrap();
+    let sum_json = store.inspect_json(&sum_req);
+    assert!(sum_json.len() <= MAX_SUMMARY_JSON_CHARS);
+    assert!(matches!(
+        store.inspect(&sum_req),
+        InspectResponse::Summary(_)
+    ));
+}
+
+#[test]
+fn apply_batch_respects_sequential_order_for_promote_then_edit_and_delete_then_create() {
+    let mut store = SceneStore::new(sample_manifest()).unwrap();
+    let eval = MockEvaluator::ok();
+    let mut t2 = RecordingTier2::default();
+
+    // Seed Tier-1 object "x".
+    let seed = store.apply_batch(
+        ApplyRequest {
+            tx_id: "tx_seed".into(),
+            state_layer: "Interior_Morning".into(),
+            ops: vec![SceneOp::LayerA(LayerAOp {
+                handle: "x".into(),
+                op: None,
+                collection: Some("Room_Bedroom".into()),
+                geometry_class: Some(GeometryClass::SolidMesh),
+                expect_smooth_arc: None,
+                uv_handedness: None,
+                support_mode: None,
+                pipe: Some("box(1,1,1)".into()),
+            })],
+            gate: GateConfig::default(),
+        },
+        &eval,
+        &mut t2,
+    );
+    assert_eq!(seed.status, "committed");
+    assert_eq!(
+        store.state().objects.get("x").unwrap().owner,
+        Owner::Tier1Forma
+    );
+    assert_eq!(store.state().tx_seq, 1);
+
+    // [LayerB(promote "x"), LayerA(edit "x")] MUST fail with ImmutableTier2Handle and roll back.
+    let bad_order = store.apply_batch(
+        ApplyRequest {
+            tx_id: "tx_promote_then_edit".into(),
+            state_layer: "Interior_Morning".into(),
+            ops: vec![
+                SceneOp::LayerB(LayerBOp {
+                    handle: "x".into(),
+                    op: "uber_material_bind".into(),
+                    collection: Some("Room_Bedroom".into()),
+                    uber_mat: Some("Uber_Wood".into()),
+                    ..LayerBOp::default()
+                }),
+                SceneOp::LayerA(LayerAOp {
+                    handle: "x".into(),
+                    op: None,
+                    collection: Some("Room_Bedroom".into()),
+                    geometry_class: None,
+                    expect_smooth_arc: None,
+                    uv_handedness: None,
+                    support_mode: None,
+                    pipe: Some("box(2,2,2)".into()),
+                }),
+            ],
+            gate: GateConfig::default(),
+        },
+        &eval,
+        &mut t2,
+    );
+    assert_eq!(bad_order.status, "rolled_back");
+    assert!(bad_order.rolled_back);
+    assert!(bad_order.promoted_handles.is_empty());
+    assert_eq!(
+        bad_order.error,
+        Some(IrError::ImmutableTier2Handle { handle: "x".into() })
+    );
+    assert_eq!(t2.rolled_back, vec!["tx_promote_then_edit"]);
+    assert_eq!(store.state().tx_seq, 1);
+    assert_eq!(
+        store.state().objects.get("x").unwrap().owner,
+        Owner::Tier1Forma
+    );
+    assert_eq!(
+        store.state().objects.get("x").unwrap().pipe.as_deref(),
+        Some("box(1,1,1)")
+    );
+
+    // Promote "x" legitimately to Tier-2, then test [LayerB(delete "x"), LayerA(create "x")].
+    let promote = store.apply_batch(
+        ApplyRequest {
+            tx_id: "tx_promote".into(),
+            state_layer: "Interior_Morning".into(),
+            ops: vec![SceneOp::LayerB(LayerBOp {
+                handle: "x".into(),
+                op: "uber_material_bind".into(),
+                collection: Some("Room_Bedroom".into()),
+                uber_mat: Some("Uber_Wood".into()),
+                ..LayerBOp::default()
+            })],
+            gate: GateConfig::default(),
+        },
+        &eval,
+        &mut t2,
+    );
+    assert_eq!(promote.status, "committed");
+    assert_eq!(
+        store.state().objects.get("x").unwrap().owner,
+        Owner::Tier2Bpy
+    );
+
+    let del_and_recreate = store.apply_batch(
+        ApplyRequest {
+            tx_id: "tx_del_create".into(),
+            state_layer: "Interior_Morning".into(),
+            ops: vec![
+                SceneOp::LayerB(LayerBOp::delete("x")),
+                SceneOp::LayerA(LayerAOp {
+                    handle: "x".into(),
+                    op: None,
+                    collection: Some("Room_Bedroom".into()),
+                    geometry_class: Some(GeometryClass::SolidMesh),
+                    expect_smooth_arc: None,
+                    uv_handedness: None,
+                    support_mode: None,
+                    pipe: Some("box(3,3,3)".into()),
+                }),
+            ],
+            gate: GateConfig::default(),
+        },
+        &eval,
+        &mut t2,
+    );
+    assert_eq!(del_and_recreate.status, "committed");
+    assert!(!del_and_recreate.rolled_back);
+    let x_new = store.state().objects.get("x").unwrap();
+    assert_eq!(x_new.owner, Owner::Tier1Forma);
+    assert_eq!(x_new.pipe.as_deref(), Some("box(3,3,3)"));
+    assert!(x_new.uber_mat.is_none());
+}

@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use formax_jolteon::{
     compute_regression_metrics, evaluate_oracle, oracle::count_ws_punct_tokens, render_contact_6up,
@@ -7,6 +8,30 @@ use formax_jolteon::{
     InvariantValue, JolteonError, ProcessEvalWorker, SceneObjectBounds, SoftwareEvalBackend,
     DEFAULT_PSNR_MIN_DB, DEFAULT_SKY_MAE_U8_MAX, TIER2_UNSUPPORTED_FEATURES,
 };
+
+fn python_cmd() -> &'static str {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for &cmd in candidates {
+        if Command::new(cmd)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return cmd;
+        }
+    }
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
 
 fn sample_scene() -> Vec<SceneObjectBounds> {
     vec![
@@ -315,6 +340,7 @@ fn test_regression_psnr_and_sky_mae_thresholds() {
 
 #[test]
 fn test_process_eval_worker_nul_protocol_and_restart() {
+    let python = python_cmd();
     let mock_script = r#"
 import sys, json
 buf = bytearray()
@@ -344,17 +370,17 @@ while True:
         buf.extend(b)
 "#;
 
-    let mut worker = ProcessEvalWorker::with_args(
-        "python3",
-        vec!["-u".into(), "-c".into(), mock_script.into()],
-    );
+    let mut worker =
+        ProcessEvalWorker::with_args(python, vec!["-u".into(), "-c".into(), mock_script.into()]);
     assert_eq!(worker.backend_name(), "jolteon_process");
 
     // 1st request: normal resident round-trip
+    let out_a = staging_dir().join("test_worker_a.png");
+    let out_a_str = out_a.to_string_lossy().into_owned();
     let r1 = worker
         .eval_frame(&EvalRequest {
             scene_path: "scene_a.glb".into(),
-            output_path: "/tmp/a.png".into(),
+            output_path: out_a_str.clone(),
             width: 512,
             height: 512,
             camera: None,
@@ -362,14 +388,16 @@ while True:
         })
         .expect("round-trip 1");
     assert!(r1.ok);
-    assert_eq!(r1.output_path.as_deref(), Some("/tmp/a.png"));
+    assert_eq!(r1.output_path.as_deref(), Some(out_a_str.as_str()));
     assert_eq!(r1.render_ms, 7);
 
     // 2nd request on same resident process
+    let out_b = staging_dir().join("test_worker_b.png");
+    let out_b_str = out_b.to_string_lossy().into_owned();
     let r2 = worker
         .eval_frame(&EvalRequest {
             scene_path: "scene_b.glb".into(),
-            output_path: "/tmp/b.png".into(),
+            output_path: out_b_str.clone(),
             width: 512,
             height: 512,
             camera: None,
@@ -377,12 +405,15 @@ while True:
         })
         .expect("round-trip 2");
     assert!(r2.ok);
-    assert_eq!(r2.output_path.as_deref(), Some("/tmp/b.png"));
+    assert_eq!(r2.output_path.as_deref(), Some(out_b_str.as_str()));
 
     // Simulate crash on first process with a fresh worker that exits on count == 1,
     // wait: if it crashes on count == 1 every time with 'crash_once', the retry would also get count == 1!
     // Let's test restart by using a state file that crashes only once across respawns.
-    let marker = staging_dir().join("test_worker_crash_once.flag");
+    let marker = staging_dir().join(format!(
+        "test_worker_crash_once_{}.flag",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&marker);
     let crash_once_script = format!(
         r#"
@@ -411,11 +442,13 @@ while True:
     );
 
     let mut resilient =
-        ProcessEvalWorker::with_args("python3", vec!["-u".into(), "-c".into(), crash_once_script]);
+        ProcessEvalWorker::with_args(python, vec!["-u".into(), "-c".into(), crash_once_script]);
+    let out_c = staging_dir().join("test_worker_c.png");
+    let out_c_str = out_c.to_string_lossy().into_owned();
     let r3 = resilient
         .eval_frame(&EvalRequest {
             scene_path: "scene_c.glb".into(),
-            output_path: "/tmp/c.png".into(),
+            output_path: out_c_str.clone(),
             width: 256,
             height: 256,
             camera: None,
@@ -423,6 +456,7 @@ while True:
         })
         .expect("worker must auto-restart after crash");
     assert!(r3.ok);
+    assert_eq!(r3.output_path.as_deref(), Some(out_c_str.as_str()));
     assert_eq!(r3.render_ms, 11);
     let _ = std::fs::remove_file(&marker);
 }

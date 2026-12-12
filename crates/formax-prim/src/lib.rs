@@ -82,13 +82,10 @@ impl ScultaAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut ch = cmd.spawn().map_err(e)?;
-        if let Some(mut s) = ch.stdin.take() {
-            s.write_all(pipe.as_bytes()).map_err(e)?;
-        }
+        let w = ch.stdin.take().map(|mut s| s.write_all(pipe.as_bytes()));
         let out = ch.wait_with_output().map_err(e)?;
-        (out.status.success() && !out.stdout.is_empty())
-            .then_some(out.stdout)
-            .ok_or(PrimError::ScultaUnavailable)
+        let ok = w.transpose().is_ok() && out.status.success() && !out.stdout.is_empty();
+        ok.then_some(out.stdout).ok_or(PrimError::ScultaUnavailable)
     }
 }
 
@@ -239,6 +236,7 @@ pub fn eval_pipe(pipe: &str) -> Result<MeshData, PrimError> {
         let (name, arg_s) = match st.find('(') {
             Some(i) if st.ends_with(')') => (st[..i].trim(), &st[i + 1..st.len() - 1]),
             Some(_) => return Err(PrimError::ParseError(st.into())),
+            None if st.contains(')') => return Err(PrimError::ParseError(st.into())),
             None => (st, ""),
         };
         let (mut kv, mut pa) = (vec![], vec![]);
@@ -316,7 +314,10 @@ pub fn eval_pipe(pipe: &str) -> Result<MeshData, PrimError> {
                     }
                 }
                 let amt = amt.map_or_else(|| f("amount", 99, 0.02), Ok)?;
-                chk(ang.is_finite() && amt.is_finite() && amt >= 0.0, "bevel")?;
+                chk(
+                    [ang, amt].iter().all(|v| v.is_finite() && *v >= 0.0),
+                    "bevel",
+                )?;
                 if let Some(sp) = prev.filter(|_| amt > 0.0 && ang <= 90.0) {
                     *m = build_spec(sp, amt)?;
                 }
@@ -340,7 +341,7 @@ pub fn eval_pipe(pipe: &str) -> Result<MeshData, PrimError> {
                     *p = [p[0] * x, p[1] * y, p[2] * z];
                     *n = norm([n[0] / x, n[1] / y, n[2] / z]);
                 }
-                if x * y * z < 0.0 {
+                if (x < 0.0) ^ (y < 0.0) ^ (z < 0.0) {
                     for t in m.indices.as_chunks_mut::<3>().0 {
                         t.swap(1, 2);
                     }

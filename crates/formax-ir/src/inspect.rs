@@ -68,7 +68,7 @@ pub fn scene_inspect(state: &SceneState, req: &InspectRequest) -> InspectRespons
         .filter(|o| flt.is_none_or(|l| o.state_layer == l))
         .collect();
     let total = matched.len();
-    if !req.summary_only {
+    if !req.summary_only || req.mode == "full" {
         let lim = if req.top_k == 0 { total } else { req.top_k };
         let objects: Vec<ObjectRecord> = matched.into_iter().take(lim).cloned().collect();
         return InspectResponse::Full(InspectFull {

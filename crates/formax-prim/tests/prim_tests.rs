@@ -229,3 +229,62 @@ fn non_finite_inputs_are_rejected() {
         );
     }
 }
+
+#[test]
+fn edge_cases_reflection_parse_errors_and_empty_glb() {
+    // Reflection / negative scale preserves outward winding and watertightness
+    for pipe in [
+        "cube(1.0) | scale(-1, 1, 1)",
+        "cube(1.0) | scale(-1, -1, -1)",
+        "cube(1.0) | scale(-1, -1, 1)",
+    ] {
+        let m = eval_pipe(pipe).expect("negative scale should evaluate");
+        assert_aabb_close(m.aabb(), [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]], 1e-5);
+        assert_watertight_and_outward(&m, pipe);
+    }
+
+    // Malformed parentheses return ParseError; transform without mesh returns InvalidArg
+    assert!(matches!(
+        eval_pipe("cyl(r=0.5"),
+        Err(PrimError::ParseError(_))
+    ));
+    assert!(matches!(eval_pipe("cyl)"), Err(PrimError::ParseError(_))));
+    assert!(matches!(
+        eval_pipe("translate(0, 0, 1)"),
+        Err(PrimError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        eval_pipe("cube(1) | bevel(sharp:-10, 0.01)"),
+        Err(PrimError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        eval_pipe("cube(1) | bevel(-0.01)"),
+        Err(PrimError::InvalidArg(_))
+    ));
+
+    // Empty MeshData still produces a valid 4-byte-aligned GLB 2.0 container
+    let glb = MeshData::default().to_glb_bytes();
+    assert_eq!(glb.len() % 4, 0);
+    assert_eq!(
+        u32::from_le_bytes(glb[0..4].try_into().unwrap()),
+        0x46546C67
+    );
+    assert_eq!(
+        u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize,
+        glb.len()
+    );
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    assert_eq!(json_len % 4, 0);
+    let v: Value = serde_json::from_slice(&glb[20..20 + json_len]).expect("valid empty glTF JSON");
+    assert_eq!(v["buffers"][0]["byteLength"], 0);
+    assert_eq!(v["accessors"][0]["count"], 0);
+
+    // ScultaAdapter handles failing/empty-stdout child process cleanly without hanging
+    let adapter = ScultaAdapter {
+        binary_path: PathBuf::from("/bin/false"),
+    };
+    assert_eq!(
+        adapter.eval_pipe_external("cube(1)"),
+        Err(PrimError::ScultaUnavailable)
+    );
+}

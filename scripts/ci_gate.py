@@ -6,7 +6,7 @@ Runs all 5 Week 1 release gates by default:
   2. Zero-GPL Dependency Tree Blocker
   3. MCP Tool Token Cost (measure-tool-cost <= 650)
   4. Gemini Schema Compat & Byte-Determinism (--schema-compat gemini)
-  5. Workspace Tests (cargo test --workspace)
+  5. Workspace Format, Clippy & Tests (cargo fmt, clippy, test with -D warnings)
 
 Exits 0 ONLY if all active gates pass.
 """
@@ -245,7 +245,7 @@ def count_rust_prod_loc(file_path: Path) -> int:
     return prod_loc
 
 
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;]*[A-Za-z]|\([0-9A-Za-z])")
 
 
 def run_cmd(
@@ -260,6 +260,8 @@ def run_cmd(
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         env=env,
     )
@@ -541,48 +543,74 @@ def find_cargo_warning_lines(stdout: str, stderr: str) -> List[str]:
 
 
 def gate_5_workspace_tests(workspace_root: Path) -> GateResult:
-    """Gate 5: Workspace Tests (cargo test --workspace with -D warnings)."""
-    env = os.environ.copy()
-    existing_rustflags = env.get("RUSTFLAGS", "").strip()
+    """Gate 5: Workspace Format, Clippy & Tests (full parity with GitHub Actions)."""
+    test_env = os.environ.copy()
+    existing_rustflags = test_env.get("RUSTFLAGS", "").strip()
     if "-D warnings" not in existing_rustflags:
-        env["RUSTFLAGS"] = f"{existing_rustflags} -D warnings".strip()
+        test_env["RUSTFLAGS"] = f"{existing_rustflags} -D warnings".strip()
 
-    rc, stdout, stderr = run_cmd(
-        ["cargo", "test", "--workspace"], cwd=workspace_root, env=env
-    )
-    warning_lines = find_cargo_warning_lines(stdout, stderr)
-    result_lines = [
-        line.strip()
-        for line in (stdout + "\n" + stderr).splitlines()
-        if "test result:" in line or "error" in line.lower()
+    checks: List[Tuple[str, List[str], Optional[Dict[str, str]]]] = [
+        ("cargo fmt", ["cargo", "fmt", "--all", "--", "--check"], None),
+        (
+            "cargo clippy",
+            ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            None,
+        ),
+        ("cargo test", ["cargo", "test", "--workspace"], test_env),
     ]
 
-    if rc == 0 and not warning_lines:
+    details: List[str] = []
+    failures: List[str] = []
+
+    for label, cmd, env in checks:
+        rc, stdout, stderr = run_cmd(cmd, cwd=workspace_root, env=env)
+        warning_lines = find_cargo_warning_lines(stdout, stderr)
+
+        if rc == 0 and not warning_lines:
+            details.append(f"{label}: PASS (0 warnings)")
+            if label == "cargo test":
+                result_lines = [
+                    line.strip()
+                    for line in (stdout + "\n" + stderr).splitlines()
+                    if "test result:" in line
+                ]
+                details.extend(result_lines[-10:])
+            continue
+
+        if rc != 0:
+            failures.append(f"{label} (exit {rc})")
+            details.append(f"{label}: FAIL (exit {rc})")
+        else:
+            failures.append(f"{label} ({len(warning_lines)} warning(s))")
+            details.append(f"{label}: FAIL ({len(warning_lines)} warning(s))")
+
+        for w in warning_lines[:10]:
+            details.append(f"  {w}")
+
+        if rc != 0:
+            tail = [
+                ANSI_ESCAPE_RE.sub("", line).rstrip()
+                for line in (stdout + "\n" + stderr).strip().splitlines()[-12:]
+                if line.strip()
+            ]
+            for t in tail:
+                details.append(f"  {t}")
+
+    if not failures:
         return GateResult(
             "Gate 5",
-            "Workspace Tests",
+            "Workspace Format, Clippy & Tests",
             "PASS",
-            "cargo test --workspace passed (0 warnings)",
-            result_lines[-10:] if result_lines else ["All tests passed."],
+            "fmt, clippy, and cargo test passed (0 warnings)",
+            details,
         )
 
-    if rc == 0 and warning_lines:
-        return GateResult(
-            "Gate 5",
-            "Workspace Tests",
-            "FAIL",
-            f"cargo test --workspace emitted {len(warning_lines)} warning(s)",
-            warning_lines[:20],
-        )
-
-    tail = (stdout + "\n" + stderr).strip().splitlines()[-20:]
-    details = warning_lines[:10] + tail
     return GateResult(
         "Gate 5",
-        "Workspace Tests",
+        "Workspace Format, Clippy & Tests",
         "FAIL",
-        f"cargo test --workspace failed (exit {rc})",
-        details[-20:],
+        f"Failed: {', '.join(failures)}",
+        details[-30:],
     )
 
 
@@ -694,7 +722,7 @@ def main(argv: List[str]) -> int:
             results.append(gate_3_mcp_token_cost(workspace_root, mcp_bin))
             results.append(gate_4_gemini_compat_and_determinism(workspace_root, mcp_bin))
 
-    # Gate 5: Workspace Tests
+    # Gate 5: Workspace Format, Clippy & Tests
     results.append(gate_5_workspace_tests(workspace_root))
 
     print_report(results)

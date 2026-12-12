@@ -449,3 +449,199 @@ fn test_schema_compat_token_cost_and_cli_modes() {
     assert_eq!(m_val["pass"], true);
     assert!(m_val["estimated_tokens"].as_u64().unwrap() <= 650);
 }
+
+#[test]
+fn test_scene_export_non_mixshader_and_layer_b_geometry_degradation() {
+    let out_dir = unique_tmp_dir("export_t2");
+
+    // 1. AddShader must emit AddShader_flattened_for_glb_export (not MixShader)
+    let mut srv_add = McpServer::new();
+    rpc(
+        &mut srv_add,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-add-1",
+                    "ops": [
+                        {"layer": "A", "handle": "box1", "pipe": "box(1,1,1)"},
+                        {
+                            "layer": "B", "handle": "box1", "op": "assign_shader",
+                            "nodes": [{"id": "a", "type": "AddShader", "inputs": {}}],
+                            "output": "a"
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    let exp_add = rpc(
+        &mut srv_add,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "glb", "output_path": out_dir.join("add.glb").to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_add["result"]["isError"], true);
+    let add_json: Value =
+        serde_json::from_str(exp_add["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(add_json["status"], "degraded");
+    assert_eq!(add_json["exit_code"], 3);
+    assert_eq!(
+        add_json["degraded_reasons"],
+        json!(["AddShader_flattened_for_glb_export"])
+    );
+
+    // 2. Volume feature must also degrade GLB export with Volume-specific reason
+    let mut srv_vol = McpServer::new();
+    rpc(
+        &mut srv_vol,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-vol-1",
+                    "ops": [
+                        {"layer": "A", "handle": "box1", "pipe": "box(1,1,1)"},
+                        {
+                            "layer": "B", "handle": "box1", "op": "assign_shader",
+                            "nodes": [{"id": "v", "type": "ShaderNodeVolumePrincipled", "inputs": {}}],
+                            "output": "v"
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    let exp_vol = rpc(
+        &mut srv_vol,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "glb", "output_path": out_dir.join("vol.glb").to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_vol["result"]["isError"], true);
+    let vol_json: Value =
+        serde_json::from_str(exp_vol["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(vol_json["status"], "degraded");
+    assert_eq!(vol_json["exit_code"], 3);
+    assert_eq!(
+        vol_json["degraded_reasons"],
+        json!(["Volume_flattened_for_glb_export"])
+    );
+
+    // 3. Pure Layer B object without pipe geometry -> tier2_bpy_geometry_omitted_in_glb
+    let mut srv_bpy = McpServer::new();
+    rpc(
+        &mut srv_bpy,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-bpy-1",
+                    "ops": [
+                        {"layer": "A", "handle": "box1", "pipe": "box(1,1,1)"},
+                        {"layer": "B", "handle": "sculpt_only", "op": "sculpt"}
+                    ]
+                }
+            }
+        }),
+    );
+    let exp_bpy = rpc(
+        &mut srv_bpy,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "glb", "output_path": out_dir.join("bpy.glb").to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_bpy["result"]["isError"], true);
+    let bpy_json: Value =
+        serde_json::from_str(exp_bpy["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bpy_json["status"], "degraded");
+    assert_eq!(bpy_json["exit_code"], 3);
+    assert_eq!(bpy_json["mesh_count"], 1);
+    assert_eq!(
+        bpy_json["degraded_reasons"],
+        json!(["tier2_bpy_geometry_omitted_in_glb"])
+    );
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_hero_crops_detects_real_clip_and_preserves_png_readonly() {
+    let mut server = McpServer::new();
+    let out_dir = unique_tmp_dir("hero_clip");
+
+    let apply = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-clip-1",
+                    "ops": [
+                        {"layer": "A", "handle": "a", "pipe": "box(1.0,1.0,1.0)"},
+                        {"layer": "A", "handle": "b", "pipe": "box(1.0,1.0,1.0) | translate(0.2,0,0)"}
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(apply["result"]["isError"], false);
+
+    let snap_before = server.store().snapshot();
+    let hc = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_render",
+                "arguments": {
+                    "mode": "hero_crops",
+                    "focus_handles": ["a", "b"],
+                    "include_image_content": true,
+                    "output_dir": out_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        server.store().snapshot(),
+        snap_before,
+        "hero_crops render must be strictly read-only"
+    );
+    assert_eq!(hc["result"]["isError"], false);
+
+    let content = hc["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let png_bytes = BASE64.decode(content[1]["data"].as_str().unwrap()).unwrap();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    let body: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["handles"], json!(["a", "b"]));
+    assert!(body["hero_crops_ms"].is_u64());
+    assert!(
+        body["oracle"]["invariants"]["CLIP"].as_u64().unwrap() >= 1,
+        "expected real CLIP overlap in hero_crops, got {:?}",
+        body["oracle"]
+    );
+    assert_eq!(body["oracle"]["status"], "fail");
+
+    let _ = fs::remove_dir_all(&out_dir);
+}

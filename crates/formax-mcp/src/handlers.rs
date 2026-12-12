@@ -5,8 +5,8 @@ use formax_ir::{
     NoopTier2Executor, SceneStore,
 };
 use formax_jolteon::{
-    evaluate_oracle, render_contact_6up, render_hero_crops, render_single, FrameMetrics,
-    SceneObjectBounds,
+    evaluate_oracle, render_contact_6up, render_hero_crops, render_single, CameraView,
+    FrameMetrics, SceneObjectBounds, SoftwareEvalBackend, TIER2_UNSUPPORTED_FEATURES,
 };
 use formax_prim::{eval_pipe, MeshData};
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,33 @@ fn collect_tier2_features(store: &SceneStore) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn eval_scene_metrics(bounds: &[SceneObjectBounds], w: u32, h: u32) -> FrameMetrics {
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for b in bounds {
+        for i in 0..3 {
+            min[i] = min[i].min(b.aabb[0][i]);
+            max[i] = max[i].max(b.aabb[1][i]);
+        }
+    }
+    let (c, r) = if bounds.is_empty() {
+        ([0.0; 3], 1.0)
+    } else {
+        let c = [0, 1, 2].map(|i| (min[i] + max[i]) * 0.5);
+        let d = [0, 1, 2].map(|i| max[i] - min[i]);
+        let rad = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(0.2) * 0.5;
+        (c, rad)
+    };
+    let dist = r * 3.1;
+    let cam = CameraView::perspective(
+        [c[0] + dist * 0.65, c[1] - dist * 0.65, c[2] + dist * 0.50],
+        c,
+        [0.0, 0.0, 1.0],
+        45.0,
+    );
+    let fb = SoftwareEvalBackend::render_view(bounds, &cam, w.max(1), h.max(1));
+    FrameMetrics::from_framebuffer(&fb, bounds)
+}
+
 type RenderTuple = (PathBuf, u32, u32, u64, u64, FrameMetrics, Vec<String>);
 
 fn run_render(
@@ -211,13 +238,14 @@ fn run_render(
             let a = render_hero_crops(bounds, &req.focus_handles, &p)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "no hero crops generated".to_string())?;
+            let metrics = eval_scene_metrics(bounds, req.width, req.height);
             Ok((
                 a.path,
                 a.width,
                 a.height,
                 a.hero_crops_ms,
                 a.hero_crops_ms,
-                FrameMetrics::passing(),
+                metrics,
                 a.handles,
             ))
         }
@@ -299,15 +327,16 @@ impl Default for ExportArgs {
     }
 }
 
-fn write_scene_glb(store: &SceneStore, out_path: &Path) -> Result<(usize, usize), String> {
+fn write_scene_glb(store: &SceneStore, out_path: &Path) -> Result<(usize, usize, usize), String> {
     let mut combined = MeshData {
         positions: Vec::new(),
         normals: Vec::new(),
         indices: Vec::new(),
     };
-    let mut count = 0usize;
+    let (mut count, mut omitted) = (0usize, 0usize);
     for obj in store.state().objects.values() {
         let Some(pipe) = obj.pipe.as_deref() else {
+            omitted += 1;
             continue;
         };
         let mesh = eval_pipe(pipe).map_err(|e| format!("handle '{}': {e}", obj.handle))?;
@@ -324,7 +353,7 @@ fn write_scene_glb(store: &SceneStore, out_path: &Path) -> Result<(usize, usize)
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(out_path, &glb).map_err(|e| e.to_string())?;
-    Ok((glb.len(), count))
+    Ok((glb.len(), count, omitted))
 }
 
 pub fn handle_export(store: &SceneStore, args: Value) -> CallToolResult {
@@ -342,17 +371,24 @@ pub fn handle_export(store: &SceneStore, args: Value) -> CallToolResult {
     if req.output_path.trim().is_empty() {
         return export_fail("glb", "", "output_path is required");
     }
-    let (bytes_written, mesh_count) = match write_scene_glb(store, Path::new(&req.output_path)) {
-        Ok(v) => v,
-        Err(e) => return export_fail("glb", &req.output_path, e),
-    };
-    let degraded_reasons: Vec<String> = collect_tier2_features(store)
+    let (bytes_written, mesh_count, omitted_count) =
+        match write_scene_glb(store, Path::new(&req.output_path)) {
+            Ok(v) => v,
+            Err(e) => return export_fail("glb", &req.output_path, e),
+        };
+    let mut reasons: BTreeSet<String> = collect_tier2_features(store)
         .into_iter()
-        .filter(|f| f.eq_ignore_ascii_case("MixShader") || f.eq_ignore_ascii_case("AddShader"))
-        .map(|_| "MixShader_flattened_for_glb_export".to_string())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .filter_map(|f| {
+            TIER2_UNSUPPORTED_FEATURES
+                .iter()
+                .find(|t| t.eq_ignore_ascii_case(f.trim()))
+                .map(|c| format!("{c}_flattened_for_glb_export"))
+        })
         .collect();
+    if omitted_count > 0 {
+        reasons.insert("tier2_bpy_geometry_omitted_in_glb".into());
+    }
+    let degraded_reasons: Vec<String> = reasons.into_iter().collect();
     let is_degraded = !degraded_reasons.is_empty();
     let (status, exit_code) = if is_degraded {
         ("degraded", 3)

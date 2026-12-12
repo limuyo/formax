@@ -202,12 +202,19 @@ impl SoftwareEvalBackend {
         height: u32,
     ) -> FrameBuffer {
         let (w, h) = (width.max(1) as usize, height.max(1) as usize);
-        let count = w * h;
+        let (wf, hf, count) = (w as f32, h as f32, w * h);
         let (mut rgba, mut depth, mut sky_mask) = (
             vec![0u8; count * 4],
             vec![f32::INFINITY; count],
             vec![true; count],
         );
+        for (y, row) in rgba.chunks_exact_mut(w * 4).enumerate() {
+            let t = (y as f32 / hf).clamp(0.0, 1.0);
+            let (r, g, b) = (135. + 75. * t, 175. + 55. * t, 225. + 20. * t);
+            row.as_chunks_mut::<4>()
+                .0
+                .fill([r as u8, g as u8, b as u8, 255]);
+        }
 
         let fwd = normalize(sub3(cam.target, cam.eye));
         let mut right = cross3(fwd, cam.up);
@@ -221,57 +228,44 @@ impl SoftwareEvalBackend {
         }
         let right = normalize(right);
         let up = normalize(cross3(right, fwd));
-        let aspect = w as f32 / h as f32;
-        let tan_half = (cam.fov_deg.to_radians() * 0.5).tan();
-        let light = normalize([0.45, 0.65, 0.61]);
+        let (aspect, tan_half) = (wf / hf, (cam.fov_deg.to_radians() * 0.5).tan());
+        let (light, ortho_inv) = (normalize([0.45, 0.65, 0.61]), inv_dir(fwd));
+        let mut try_hit = |idx: usize, hit_t: f32, col: [u8; 3], n: [f32; 3]| {
+            if hit_t > 0.001 && hit_t < depth[idx] {
+                let s = 0.28 + 0.72 * dot3(n, light).max(0.0);
+                let ch = |c: u8| (c as f32 * s).min(255.0) as u8;
+                let px = [ch(col[0]), ch(col[1]), ch(col[2]), 255];
+                rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                (depth[idx], sky_mask[idx]) = (hit_t, false);
+            }
+        };
 
-        for y in 0..h {
-            let v = 1.0 - 2.0 * ((y as f32 + 0.5) / h as f32);
-            let t = (y as f32 / h as f32).clamp(0.0, 1.0);
-            let sky = [
-                (135.0 + 75.0 * t) as u8,
-                (175.0 + 55.0 * t) as u8,
-                (225.0 + 20.0 * t) as u8,
-            ];
-
-            for x in 0..w {
-                let u = 2.0 * ((x as f32 + 0.5) / w as f32) - 1.0;
-                let (origin, dir) = match cam.ortho_half_extent {
-                    Some(ext) => (lin3(cam.eye, right, u * ext * aspect, up, v * ext), fwd),
-                    None => (
-                        cam.eye,
-                        normalize(lin3(fwd, right, u * aspect * tan_half, up, v * tan_half)),
-                    ),
-                };
-                let inv = dir.map(|c| {
-                    if c.abs() > 1e-8 {
-                        1.0 / c
-                    } else {
-                        f32::INFINITY
-                    }
-                });
-                let (mut best_t, mut best_col, mut best_n) = (f32::INFINITY, sky, [0.0, 0.0, 1.0]);
-                for obj in objects {
-                    if let Some((hit_t, n)) = ray_aabb(origin, inv, obj.aabb) {
-                        if hit_t > 0.001 && hit_t < best_t {
-                            (best_t, best_col, best_n) = (hit_t, obj.color, n);
+        let basis = (right, up, fwd);
+        let proj = (cam.ortho_half_extent, aspect, tan_half);
+        for obj in objects {
+            let Some([x0, x1, y0, y1]) = project_aabb(obj.aabb, cam.eye, basis, proj, (w, h))
+            else {
+                continue;
+            };
+            for y in y0..=y1 {
+                let v = 1.0 - 2.0 * ((y as f32 + 0.5) / hf);
+                if let Some(ext) = cam.ortho_half_extent {
+                    let (rb, ue) = (add_s(cam.eye, up, v * ext), ext * aspect);
+                    for x in x0..=x1 {
+                        let o = add_s(rb, right, (2.0 * ((x as f32 + 0.5) / wf) - 1.0) * ue);
+                        if let Some((t, n)) = ray_aabb(o, ortho_inv, obj.aabb) {
+                            try_hit(y * w + x, t, obj.color, n);
                         }
                     }
-                }
-                let idx = y * w + x;
-                let p = idx * 4;
-                if best_t.is_finite() {
-                    let s = 0.28 + 0.72 * dot3(best_n, light).max(0.0);
-                    rgba[p..p + 4].copy_from_slice(&[
-                        (best_col[0] as f32 * s).min(255.0) as u8,
-                        (best_col[1] as f32 * s).min(255.0) as u8,
-                        (best_col[2] as f32 * s).min(255.0) as u8,
-                        255,
-                    ]);
-                    depth[idx] = best_t;
-                    sky_mask[idx] = false;
                 } else {
-                    rgba[p..p + 4].copy_from_slice(&[sky[0], sky[1], sky[2], 255]);
+                    let (rb, ut) = (add_s(fwd, up, v * tan_half), aspect * tan_half);
+                    for x in x0..=x1 {
+                        let u = (2.0 * ((x as f32 + 0.5) / wf) - 1.0) * ut;
+                        let inv = inv_dir(normalize(add_s(rb, right, u)));
+                        if let Some((t, n)) = ray_aabb(cam.eye, inv, obj.aabb) {
+                            try_hit(y * w + x, t, obj.color, n);
+                        }
+                    }
                 }
             }
         }
@@ -312,6 +306,62 @@ impl EvalBackend for SoftwareEvalBackend {
     }
 }
 
+fn inv_dir(dir: [f32; 3]) -> [f32; 3] {
+    dir.map(|c| {
+        if c.abs() > 1e-8 {
+            1.0 / c
+        } else {
+            f32::INFINITY
+        }
+    })
+}
+
+fn project_aabb(
+    aabb: [[f32; 3]; 2],
+    eye: [f32; 3],
+    (r, up, fwd): ([f32; 3], [f32; 3], [f32; 3]),
+    (ortho, asp, th): (Option<f32>, f32, f32),
+    (w, h): (usize, usize),
+) -> Option<[usize; 4]> {
+    let (wf, hf, mw, mh) = (w as f32, h as f32, w - 1, h - 1);
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    let (mut front, mut behind) = (false, false);
+    for c in 0..8 {
+        let d = sub3(
+            [aabb[c & 1][0], aabb[(c >> 1) & 1][1], aabb[(c >> 2) & 1][2]],
+            eye,
+        );
+        let rz = dot3(d, fwd);
+        (front, behind) = (front || rz > 0.001, behind || rz <= 0.001);
+        let (sx, sy) = match ortho {
+            Some(ext) => (ext * asp, ext),
+            None if rz > 0.001 => (rz * asp * th, rz * th),
+            None => continue,
+        };
+        let px = (dot3(d, r) / sx + 1.0) * 0.5 * wf - 0.5;
+        let py = (1.0 - dot3(d, up) / sy) * 0.5 * hf - 0.5;
+        (x0, y0, x1, y1) = (x0.min(px), y0.min(py), x1.max(px), y1.max(py));
+    }
+    if !front {
+        return None;
+    }
+    if ortho.is_none() && behind {
+        return Some([0, mw, 0, mh]);
+    }
+    if x1 + 1.0 < 0.0 || x0 - 1.0 >= wf || y1 + 1.0 < 0.0 || y0 - 1.0 >= hf {
+        return None;
+    }
+    let cl = |v: f32, hi: usize| v.clamp(0.0, hi as f32) as usize;
+    let (ax, bx) = (cl((x0 - 1.0).floor(), mw), cl((x1 + 1.0).ceil(), mw));
+    let (ay, by) = (cl((y0 - 1.0).floor(), mh), cl((y1 + 1.0).ceil(), mh));
+    Some([ax, bx, ay, by])
+}
+
 fn ray_aabb(origin: [f32; 3], inv: [f32; 3], aabb: [[f32; 3]; 2]) -> Option<(f32, [f32; 3])> {
     let (mut tmin, mut tmax, mut axis_hit, mut sign_hit) =
         (f32::NEG_INFINITY, f32::INFINITY, 0, -1.0_f32);
@@ -322,11 +372,9 @@ fn ray_aabb(origin: [f32; 3], inv: [f32; 3], aabb: [[f32; 3]; 2]) -> Option<(f32
             }
             continue;
         }
-        let (mut t0, mut t1, mut sign) = (
-            (aabb[0][a] - origin[a]) * inv[a],
-            (aabb[1][a] - origin[a]) * inv[a],
-            -1.0_f32,
-        );
+        let (a0, a1) = (aabb[0][a], aabb[1][a]);
+        let (mut t0, mut t1, mut sign) =
+            ((a0 - origin[a]) * inv[a], (a1 - origin[a]) * inv[a], -1.0);
         if t0 > t1 {
             std::mem::swap(&mut t0, &mut t1);
             sign = 1.0;
@@ -347,12 +395,8 @@ fn ray_aabb(origin: [f32; 3], inv: [f32; 3], aabb: [[f32; 3]; 2]) -> Option<(f32
     Some((tmin, n))
 }
 
-fn lin3(base: [f32; 3], a: [f32; 3], sa: f32, b: [f32; 3], sb: f32) -> [f32; 3] {
-    [
-        base[0] + a[0] * sa + b[0] * sb,
-        base[1] + a[1] * sa + b[1] * sb,
-        base[2] + a[2] * sa + b[2] * sb,
-    ]
+fn add_s(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]
 }
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]

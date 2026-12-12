@@ -46,9 +46,8 @@ impl MeshData {
         let (pc, nc, ic) = (self.positions.len(), self.normals.len(), self.indices.len());
         let (pl, nl, il) = (pc * 12, nc * 12, ic * 4);
         let mut bin = Vec::with_capacity(pl + nl + il + 4);
-        for c in self.positions.iter().chain(&self.normals).flatten() {
-            bin.extend(c.to_le_bytes());
-        }
+        let floats = self.positions.iter().chain(&self.normals).flatten();
+        bin.extend(floats.flat_map(|c| c.to_le_bytes()));
         bin.extend(self.indices.iter().flat_map(|i| i.to_le_bytes()));
         bin.resize(bin.len().div_ceil(4) * 4, 0);
         let bl = bin.len();
@@ -128,7 +127,10 @@ fn face(m: &mut MeshData, pts: &[[f32; 3]], n: [f32; 3], flip: bool) {
 }
 
 fn lathe(seg: usize, prof: &[(f32, f32)], sm: bool) -> MeshData {
-    let mut m = MeshData::default();
+    let (n, mut m) = (prof.len().saturating_sub(1) * seg, MeshData::default());
+    m.positions.reserve(n * 2);
+    m.normals.reserve(n * 2);
+    m.indices.reserve(n * 6);
     let sc: Vec<_> = (0..seg)
         .map(|i| (TAU * i as f32 / seg as f32).sin_cos())
         .collect();
@@ -144,11 +146,10 @@ fn lathe(seg: usize, prof: &[(f32, f32)], sm: bool) -> MeshData {
         }
         for i in 0..seg {
             let (a, b) = (b0 + 2 * i as u32, b0 + 2 * ((i + 1) % seg) as u32);
-            if r0 > 0.0 {
-                m.indices.extend([a, b, a + 1]);
-            }
-            if r1 > 0.0 {
-                m.indices.extend([b, b + 1, a + 1]);
+            for (r, t) in [(r0, [a, b, a + 1]), (r1, [b, b + 1, a + 1])] {
+                if r > 0.0 {
+                    m.indices.extend(t);
+                }
             }
         }
     }
@@ -196,12 +197,9 @@ fn box_mesh(hf: [f32; 3], bv: f32) -> MeshData {
     m
 }
 
-fn build_spec(spec: Spec, bv: f32) -> Res<MeshData> {
-    chk(bv.is_finite(), "bevel")?;
+fn build_spec(spec: Spec, bv: f32) -> MeshData {
     match spec {
         Spec::Cyl(r, h, seg) | Spec::Cone(r, h, seg) => {
-            pos(&[r, h], "cyl/cone")?;
-            chk(seg >= 3, "seg>=3")?;
             let (z, b) = (h * 0.5, bv.clamp(0.0, r.min(h * 0.5) * 0.45));
             let (rb, zb) = (r - b, z - b);
             let p: &[(f32, f32)] = match (matches!(spec, Spec::Cyl(..)), b > 1e-6) {
@@ -210,12 +208,9 @@ fn build_spec(spec: Spec, bv: f32) -> Res<MeshData> {
                 (false, true) => &[(0., -z), (rb, -z), (r, -zb), (0., z)],
                 (false, false) => &[(0., -z), (r, -z), (0., z)],
             };
-            Ok(lathe(seg, p, false))
+            lathe(seg, p, false)
         }
-        Spec::Box(w, d, h) => {
-            pos(&[w, d, h], "box")?;
-            Ok(box_mesh([w * 0.5, d * 0.5, h * 0.5], bv))
-        }
+        Spec::Box(w, d, h) => box_mesh([w * 0.5, d * 0.5, h * 0.5], bv),
     }
 }
 
@@ -246,40 +241,37 @@ pub fn eval_pipe(pipe: &str) -> Result<MeshData, PrimError> {
                 None => pa.push(p),
             }
         }
-        let f = |k, i, d| -> Res<f32> {
-            let v: f32 = arg(&kv, &pa, k, i, d)?;
-            chk(v.is_finite(), k)?;
-            Ok(v)
-        };
+        let f =
+            |k, i, d| arg::<f32>(&kv, &pa, k, i, d).and_then(|v| chk(v.is_finite(), k).map(|_| v));
         let u = |k, i, d| arg::<usize>(&kv, &pa, k, i, d);
         let prev = spec.take();
         match name {
-            "cyl" | "cone" | "box" | "cube" => {
-                let sp = match name {
-                    "cyl" => Spec::Cyl(f("r", 0, 0.5)?, f("h", 1, 1.0)?, u("seg", 2, 32)?),
-                    "cone" => Spec::Cone(f("r", 0, 0.5)?, f("h", 1, 1.0)?, u("seg", 2, 32)?),
-                    "box" => Spec::Box(f("w", 0, 1.0)?, f("d", 1, 1.0)?, f("h", 2, 1.0)?),
-                    _ => {
-                        let s = f("s", 0, 1.0)?;
-                        Spec::Box(s, s, s)
-                    }
+            "cyl" | "cone" => {
+                let (r, h, s) = (f("r", 0, 0.5)?, f("h", 1, 1.0)?, u("seg", 2, 32)?);
+                pos(&[r, h], "cyl/cone")?;
+                chk(s >= 3, "seg>=3")?;
+                let sp = (if name == "cyl" { Spec::Cyl } else { Spec::Cone })(r, h, s);
+                (mesh, spec) = (None, Some(sp));
+            }
+            "box" | "cube" => {
+                let [w, d, h] = if name == "cube" {
+                    [f("s", 0, 1.0)?; 3]
+                } else {
+                    [f("w", 0, 1.0)?, f("d", 1, 1.0)?, f("h", 2, 1.0)?]
                 };
-                (mesh, spec) = (Some(build_spec(sp, 0.0)?), Some(sp));
-                continue;
+                pos(&[w, d, h], "box")?;
+                (mesh, spec) = (None, Some(Spec::Box(w, d, h)));
             }
             "sphere" => {
                 let (r, seg) = (f("r", 0, 0.5)?, u("seg", 1, 24)?);
                 pos(&[r], "sphere")?;
                 chk(seg >= 4, "seg>=4")?;
                 let rn = (seg / 2).max(4);
-                let p: Vec<_> = (0..=rn)
-                    .map(|i| {
-                        let (s, c) = (PI * i as f32 / rn as f32).sin_cos();
-                        (if i == 0 || i == rn { 0.0 } else { r * s }, -r * c)
-                    })
-                    .collect();
-                mesh = Some(lathe(seg, &p, true));
-                continue;
+                let pt = |i| {
+                    let (s, c) = (PI * i as f32 / rn as f32).sin_cos();
+                    (if i == 0 || i == rn { 0.0 } else { r * s }, -r * c)
+                };
+                mesh = Some(lathe(seg, &(0..=rn).map(pt).collect::<Vec<_>>(), true));
             }
             "plane" => {
                 let (w, d) = (f("w", 0, 1.0)?, f("d", 1, 1.0)?);
@@ -288,79 +280,87 @@ pub fn eval_pipe(pipe: &str) -> Result<MeshData, PrimError> {
                 let q = [[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0]];
                 face(&mut m, &q, [0.0, 0.0, 1.0], false);
                 mesh = Some(m);
-                continue;
             }
-            _ => {}
-        }
-        if !matches!(name, "bevel" | "translate" | "scale" | "rotate") {
-            return Err(PrimError::UnknownOp(name.into()));
-        }
-        let m = mesh
-            .as_mut()
-            .ok_or_else(|| PrimError::InvalidArg("no mesh".into()))?;
-        match name {
             "bevel" => {
+                chk(prev.is_some() || mesh.is_some(), "no mesh")?;
                 let (mut ang, mut amt) = (30.0_f32, None);
                 for &p in &pa {
                     let s = p.strip_prefix("sharp:");
-                    let n: f32 = s
+                    let n = s
                         .unwrap_or(p)
                         .parse()
                         .map_err(|_| PrimError::InvalidArg(p.into()))?;
-                    if s.is_some() {
-                        ang = n;
-                    } else {
-                        amt = Some(n);
+                    match s {
+                        Some(_) => ang = n,
+                        None => amt = Some(n),
                     }
                 }
                 let amt = amt.map_or_else(|| f("amount", 99, 0.02), Ok)?;
                 chk(
-                    [ang, amt].iter().all(|v| v.is_finite() && *v >= 0.0),
+                    ang.is_finite() && ang >= 0.0 && amt.is_finite() && amt >= 0.0,
                     "bevel",
                 )?;
-                if let Some(sp) = prev.filter(|_| amt > 0.0 && ang <= 90.0) {
-                    *m = build_spec(sp, amt)?;
+                if let Some(sp) = prev {
+                    mesh = Some(build_spec(
+                        sp,
+                        if amt > 0.0 && ang <= 90.0 { amt } else { 0.0 },
+                    ));
                 }
             }
-            "translate" => {
-                let (x, y, z) = (f("x", 0, 0.0)?, f("y", 1, 0.0)?, f("z", 2, 0.0)?);
-                m.positions
-                    .iter_mut()
-                    .for_each(|p| *p = [p[0] + x, p[1] + y, p[2] + z]);
-            }
-            "scale" => {
-                let uni = (pa.len() == 1 && kv.is_empty()) || kv.iter().any(|x| x.0 == "s");
-                let (x, y, z) = if uni {
-                    let s = f("s", 0, 1.0)?;
-                    (s, s, s)
-                } else {
-                    (f("x", 0, 1.0)?, f("y", 1, 1.0)?, f("z", 2, 1.0)?)
-                };
-                chk(x != 0.0 && y != 0.0 && z != 0.0, "scale")?;
-                for (p, n) in m.positions.iter_mut().zip(&mut m.normals) {
-                    *p = [p[0] * x, p[1] * y, p[2] * z];
-                    *n = norm([n[0] / x, n[1] / y, n[2] / z]);
-                }
-                if (x < 0.0) ^ (y < 0.0) ^ (z < 0.0) {
-                    for t in m.indices.as_chunks_mut::<3>().0 {
-                        t.swap(1, 2);
+            "translate" | "scale" | "rotate" => {
+                mesh = prev.map(|sp| build_spec(sp, 0.0)).or(mesh);
+                let m = mesh
+                    .as_mut()
+                    .ok_or_else(|| PrimError::InvalidArg("no mesh".into()))?;
+                match name {
+                    "translate" => {
+                        let (x, y, z) = (f("x", 0, 0.0)?, f("y", 1, 0.0)?, f("z", 2, 0.0)?);
+                        m.positions
+                            .iter_mut()
+                            .for_each(|p| *p = [p[0] + x, p[1] + y, p[2] + z]);
+                    }
+                    "scale" => {
+                        let uni = (pa.len() == 1 && kv.is_empty()) || kv.iter().any(|x| x.0 == "s");
+                        let [x, y, z] = if uni {
+                            [f("s", 0, 1.0)?; 3]
+                        } else {
+                            [f("x", 0, 1.0)?, f("y", 1, 1.0)?, f("z", 2, 1.0)?]
+                        };
+                        chk(x != 0.0 && y != 0.0 && z != 0.0, "scale")?;
+                        for (p, n) in m.positions.iter_mut().zip(&mut m.normals) {
+                            (*p, *n) = (
+                                [p[0] * x, p[1] * y, p[2] * z],
+                                norm([n[0] / x, n[1] / y, n[2] / z]),
+                            );
+                        }
+                        if (x < 0.0) ^ (y < 0.0) ^ (z < 0.0) {
+                            m.indices
+                                .as_chunks_mut::<3>()
+                                .0
+                                .iter_mut()
+                                .for_each(|t| t.swap(1, 2));
+                        }
+                    }
+                    _ => {
+                        let (sx, cx) = f("rx", 0, 0.0)?.to_radians().sin_cos();
+                        let (sy, cy) = f("ry", 1, 0.0)?.to_radians().sin_cos();
+                        let (sz, cz) = f("rz", 2, 0.0)?.to_radians().sin_cos();
+                        let rot = |[x, y, z]: [f32; 3]| {
+                            let (y1, z1) = (cx * y - sx * z, sx * y + cx * z);
+                            let (x2, z2) = (cy * x + sy * z1, -sy * x + cy * z1);
+                            [cz * x2 - sz * y1, sz * x2 + cz * y1, z2]
+                        };
+                        m.positions
+                            .iter_mut()
+                            .zip(&mut m.normals)
+                            .for_each(|(p, n)| (*p, *n) = (rot(*p), norm(rot(*n))));
                     }
                 }
             }
-            _ => {
-                let (sx, cx) = f("rx", 0, 0.0)?.to_radians().sin_cos();
-                let (sy, cy) = f("ry", 1, 0.0)?.to_radians().sin_cos();
-                let (sz, cz) = f("rz", 2, 0.0)?.to_radians().sin_cos();
-                let rot = |[x, y, z]: [f32; 3]| {
-                    let (y1, z1) = (cx * y - sx * z, sx * y + cx * z);
-                    let (x2, z2) = (cy * x + sy * z1, -sy * x + cy * z1);
-                    [cz * x2 - sz * y1, sz * x2 + cz * y1, z2]
-                };
-                for (p, n) in m.positions.iter_mut().zip(&mut m.normals) {
-                    (*p, *n) = (rot(*p), norm(rot(*n)));
-                }
-            }
+            _ => return Err(PrimError::UnknownOp(name.into())),
         }
     }
-    mesh.ok_or(PrimError::EmptyPipe)
+    spec.map(|sp| build_spec(sp, 0.0))
+        .or(mesh)
+        .ok_or(PrimError::EmptyPipe)
 }

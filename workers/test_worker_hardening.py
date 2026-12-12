@@ -3,18 +3,54 @@
 
 from __future__ import annotations
 
+import ast
 import base64
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 
 WORKERS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = WORKERS_DIR.parent
 WORKER_SCRIPT = WORKERS_DIR / "blender_worker.py"
+RUST_IR_TYPES = REPO_ROOT / "crates" / "formax-ir" / "src" / "types.rs"
+RUST_ORACLE = REPO_ROOT / "crates" / "formax-jolteon" / "src" / "oracle.rs"
 VALID_GLB = b"glTF\x02\x00\x00\x00\x14\x00\x00\x00\x00\x00\x00\x00JSON"
+
+
+def _load_worker_module() -> ModuleType:
+    """Import workers/blender_worker.py in isolation without mutating sys.path."""
+    spec = importlib.util.spec_from_file_location("_formax_blender_worker_contract", WORKER_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _extract_rust_delimited_block(source: str, anchor: str, open_ch: str = "{", close_ch: str = "}") -> str:
+    """Extract the first balanced `{...}` or `[...]` block following `anchor`."""
+    idx = source.find(anchor)
+    if idx < 0:
+        raise AssertionError(f"anchor not found in Rust source: {anchor!r}")
+    start = source.find(open_ch, idx)
+    if start < 0:
+        raise AssertionError(f"opening {open_ch!r} not found after {anchor!r}")
+    depth = 0
+    for pos in range(start, len(source)):
+        ch = source[pos]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return source[start : pos + 1]
+    raise AssertionError(f"unterminated {open_ch}...{close_ch} block after {anchor!r}")
 
 
 class HardeningWorkerClient:
@@ -474,6 +510,191 @@ class TestWorkerHardening(unittest.TestCase):
         finally:
             rc, stderr = client.close()
         self.assertEqual(rc, 0, msg=stderr.decode("utf-8", errors="replace"))
+
+
+class TestCrossLanguageContracts(unittest.TestCase):
+    """Mechanical cross-language contract tests replacing prose rules in docs/ARCHITECTURE.md."""
+
+    def test_stdout_isolation_precedes_bpy_import_in_main(self) -> None:
+        source = WORKER_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(WORKER_SCRIPT))
+
+        # 1. bpy and bmesh must NEVER be imported at module top level (outside defs/classes).
+        forbidden = {"bpy", "bmesh"}
+
+        def _walk_top_level(node: ast.AST) -> list[str]:
+            found: list[str] = []
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(child, ast.Import):
+                    for alias in child.names:
+                        root = alias.name.split(".", 1)[0]
+                        if root in forbidden:
+                            found.append(f"import {alias.name} (line {child.lineno})")
+                elif isinstance(child, ast.ImportFrom) and child.module:
+                    root = child.module.split(".", 1)[0]
+                    if root in forbidden:
+                        found.append(f"from {child.module} import ... (line {child.lineno})")
+                found.extend(_walk_top_level(child))
+            return found
+
+        top_level_blender_imports = _walk_top_level(tree)
+        self.assertEqual(
+            top_level_blender_imports,
+            [],
+            msg=f"bpy/bmesh must never be imported at module top level: {top_level_blender_imports}",
+        )
+
+        # 2. Verify create_backend() is where lazy bpy/bmesh imports live.
+        fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertIn("create_backend", fns)
+        self.assertIn("main", fns)
+
+        backend_imports: set[str] = set()
+        for node in ast.walk(fns["create_backend"]):
+            if isinstance(node, ast.Import):
+                backend_imports.update(a.name.split(".", 1)[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                backend_imports.add(node.module.split(".", 1)[0])
+        self.assertTrue(
+            forbidden.issubset(backend_imports),
+            msg=f"create_backend() must lazily import bpy and bmesh; found {backend_imports}",
+        )
+
+        # 3. In main(), isolate_protocol_stdout() must execute unconditionally before create_backend().
+        main_fn = fns["main"]
+        iso_stmt_indices: list[tuple[int, int]] = []
+        create_stmt_indices: list[tuple[int, int]] = []
+
+        def _calls_in_node(node: ast.AST, target: str) -> list[int]:
+            lines: list[int] = []
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == target:
+                    lines.append(sub.lineno)
+            return lines
+
+        for idx, stmt in enumerate(main_fn.body):
+            # isolate_protocol_stdout() must be a direct top-level statement (not guarded by an if/try branch).
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                for ln in _calls_in_node(stmt, "isolate_protocol_stdout"):
+                    iso_stmt_indices.append((idx, ln))
+            for ln in _calls_in_node(stmt, "create_backend"):
+                create_stmt_indices.append((idx, ln))
+
+        self.assertTrue(iso_stmt_indices, msg="main() must call isolate_protocol_stdout() unconditionally")
+        self.assertTrue(create_stmt_indices, msg="main() must call create_backend()")
+
+        first_iso_idx, first_iso_line = iso_stmt_indices[0]
+        earliest_create_idx, earliest_create_line = min(create_stmt_indices)
+        self.assertLess(
+            first_iso_idx,
+            earliest_create_idx,
+            msg=(
+                f"isolate_protocol_stdout() (stmt {first_iso_idx}, line {first_iso_line}) "
+                f"must precede create_backend() (stmt {earliest_create_idx}, line {earliest_create_line}) in main()"
+            ),
+        )
+        self.assertLess(first_iso_line, earliest_create_line)
+
+    def test_socket_aliases_match_rust_ir_contract(self) -> None:
+        rust_src = RUST_IR_TYPES.read_text(encoding="utf-8")
+        fn_block = _extract_rust_delimited_block(rust_src, "pub fn resolve_socket_index")
+
+        matches = re.findall(
+            r'\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)\s*=>\s*Some\(\s*(\d+)\s*\)',
+            fn_block,
+        )
+        self.assertTrue(matches, msg="failed to parse socket alias match arms from formax-ir/src/types.rs")
+        rust_aliases: dict[tuple[str, str], int] = {
+            (node_type, sock_name): int(idx) for node_type, sock_name, idx in matches
+        }
+        self.assertEqual(len(rust_aliases), len(matches), msg="duplicate socket alias arm in Rust resolve_socket_index")
+
+        worker = _load_worker_module()
+        self.assertEqual(
+            worker.SOCKET_ALIASES,
+            rust_aliases,
+            msg="workers/blender_worker.py::SOCKET_ALIASES drifted from crates/formax-ir/src/types.rs::resolve_socket_index",
+        )
+
+    def test_tier2_feature_keywords_cover_rust_ir_and_oracle_contracts(self) -> None:
+        worker = _load_worker_module()
+
+        # 1. Exercise detect_tier2_features() across all 10 canonical worker shader/node features.
+        expected_canonical = sorted([
+            "MixShader",
+            "AddShader",
+            "Volume",
+            "HairBSDF",
+            "ProceduralNoise",
+            "Displacement",
+            "CustomNodeGroup",
+            "Coat",
+            "Subsurface",
+            "Transmission",
+        ])
+        probe_cases: list[tuple[str, dict]] = [
+            ("MixShader", {"type": "ShaderNodeMixShader", "inputs": {}}),
+            ("AddShader", {"type": "AddShader", "inputs": {}}),
+            ("Volume", {"type": "ShaderNodeVolumePrincipled", "inputs": {}}),
+            ("HairBSDF", {"type": "PrincipledHairBSDF", "inputs": {}}),
+            ("ProceduralNoise", {"type": "ShaderNodeTexNoise", "inputs": {}}),
+            ("Displacement", {"type": "ShaderNodeDisplacement", "inputs": {}}),
+            ("CustomNodeGroup", {"type": "ShaderNodeGroup", "inputs": {}}),
+            ("Coat", {"type": "PrincipledBSDF", "inputs": {"Coat Weight": 0.5}}),
+            ("Subsurface", {"type": "PrincipledBSDF", "inputs": {"Subsurface Weight": 0.25}}),
+            ("Transmission", {"type": "PrincipledBSDF", "inputs": {"Transmission Weight": 0.8}}),
+        ]
+        for expected_tag, node in probe_cases:
+            detected = worker.detect_tier2_features(shader_graph={"nodes": [node]})
+            self.assertEqual(
+                detected,
+                [expected_tag],
+                msg=f"node {node!r} should detect [{expected_tag!r}], got {detected!r}",
+            )
+
+        combined = worker.detect_tier2_features(nodes=[node for _, node in probe_cases])
+        self.assertEqual(combined, expected_canonical)
+
+        # Zero-valued / inactive PrincipledBSDF inputs must not produce false-positive Tier-2 tags.
+        clean_principled = {
+            "type": "PrincipledBSDF",
+            "inputs": {"Coat Weight": 0.0, "Subsurface Weight": 0.0, "Transmission Weight": 0.0},
+        }
+        self.assertEqual(worker.detect_tier2_features(shader_graph={"nodes": [clean_principled]}), [])
+
+        # 2. Cross-check Rust formax-ir Tier-2 feature tags against formax-jolteon oracle contract.
+        ir_src = RUST_IR_TYPES.read_text(encoding="utf-8")
+        ir_detect_block = _extract_rust_delimited_block(ir_src, "pub fn detect_tier2_features")
+        rust_ir_features = set(re.findall(r'Some\(\s*"([^"]+)"\s*\)', ir_detect_block))
+        self.assertTrue(rust_ir_features, msg="failed to parse Tier-2 features from formax-ir/src/types.rs")
+
+        oracle_src = RUST_ORACLE.read_text(encoding="utf-8")
+        oracle_tail = oracle_src[oracle_src.index("pub const TIER2_UNSUPPORTED_FEATURES") :]
+        oracle_array = _extract_rust_delimited_block(
+            oracle_tail, "= &[", open_ch="[", close_ch="]"
+        )
+        oracle_features = set(re.findall(r'"([^"]+)"', oracle_array))
+        self.assertTrue(oracle_features, msg="failed to parse TIER2_UNSUPPORTED_FEATURES from formax-jolteon/src/oracle.rs")
+
+        self.assertEqual(
+            rust_ir_features,
+            oracle_features,
+            msg="formax-ir ShaderGraph::detect_tier2_features drifted from formax-jolteon TIER2_UNSUPPORTED_FEATURES",
+        )
+
+        # 3. Verify shared shader-node Tier-2 feature names align across Python worker, Rust IR, and Oracle.
+        shared_shader_features = {"MixShader", "AddShader", "Volume"}
+        self.assertTrue(shared_shader_features.issubset(rust_ir_features))
+        self.assertTrue(shared_shader_features.issubset(oracle_features))
+        self.assertTrue(shared_shader_features.issubset(set(combined)))
+        # PrincipledHairBSDF / BsdfHairPrincipled must be recognized on both sides of the IPC boundary.
+        self.assertIn("HairCurves", rust_ir_features)
+        self.assertEqual(
+            worker.detect_tier2_features(nodes=[{"type": "ShaderNodeBsdfHairPrincipled"}]),
+            ["HairBSDF"],
+        )
 
 
 if __name__ == "__main__":

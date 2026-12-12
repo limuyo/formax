@@ -3,7 +3,11 @@ use std::fmt::Write;
 use crate::{clean_ascii_f32, normal_at, NamedMesh};
 
 pub(crate) fn encode_obj(meshes: &[NamedMesh]) -> Vec<u8> {
-    let mut out = String::from("# FormaX OBJ export\n");
+    let total_verts: usize = meshes.iter().map(|m| m.mesh.positions.len()).sum();
+    let total_faces: usize = meshes.iter().map(|m| m.mesh.indices.len() / 3).sum();
+    let mut out =
+        String::with_capacity(24 + meshes.len() * 24 + total_verts * 68 + total_faces * 28);
+    out.push_str("# FormaX OBJ export\n");
     let mut vertex_offset: usize = 0;
 
     for named in meshes {

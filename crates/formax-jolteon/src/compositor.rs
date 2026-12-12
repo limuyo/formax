@@ -46,14 +46,14 @@ pub fn encode_rgba_png(
             "RGBA buffer size mismatch".into(),
         ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p)?;
     }
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(path)?), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::FilterType::Sub);
     encoder.write_header()?.write_image_data(rgba)?;
     Ok(())
 }
@@ -65,8 +65,7 @@ fn aabb_center_radius(min: [f32; 3], max: [f32; 3], min_r: f32) -> ([f32; 3], f3
         (min[2] + max[2]) * 0.5,
     ];
     let (dx, dy, dz) = (max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-    let r = (dx * dx + dy * dy + dz * dz).sqrt().max(min_r) * 0.5;
-    (c, r)
+    (c, (dx * dx + dy * dy + dz * dz).sqrt().max(min_r) * 0.5)
 }
 
 fn scene_bounds(objects: &[SceneObjectBounds]) -> ([f32; 3], f32) {
@@ -92,40 +91,52 @@ fn blit_tile(canvas: &mut [u8], canvas_w: u32, tile: &FrameBuffer, dst_x: u32, d
     }
 }
 
+fn render_tiles_parallel(
+    objects: &[SceneObjectBounds],
+    views: &[CameraView],
+) -> Result<Vec<FrameBuffer>, JolteonError> {
+    std::thread::scope(|s| {
+        let hs: Vec<_> = views
+            .iter()
+            .map(|c| {
+                s.spawn(move || SoftwareEvalBackend::render_view(objects, c, TILE_SIZE, TILE_SIZE))
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| JolteonError::WorkerProtocol("tile thread failed".into()))
+            })
+            .collect()
+    })
+}
+
 pub fn render_contact_6up(
     objects: &[SceneObjectBounds],
     out_path: &Path,
 ) -> Result<RenderArtifact, JolteonError> {
     let start = Instant::now();
     let (c, r) = scene_bounds(objects);
-    let (dist, half_ext) = (r * 3.0, r * 1.35);
+    let (d, z) = (r * 3.0, [0.0, 0.0, 1.0]);
+    let ortho = |eye, up| CameraView::orthographic(eye, c, up, r * 1.35);
     let views = [
-        CameraView::orthographic([c[0], c[1] - dist, c[2]], c, [0.0, 0.0, 1.0], half_ext),
-        CameraView::orthographic([c[0], c[1] + dist, c[2]], c, [0.0, 0.0, 1.0], half_ext),
-        CameraView::orthographic([c[0] - dist, c[1], c[2]], c, [0.0, 0.0, 1.0], half_ext),
-        CameraView::orthographic([c[0] + dist, c[1], c[2]], c, [0.0, 0.0, 1.0], half_ext),
-        CameraView::orthographic([c[0], c[1], c[2] + dist], c, [0.0, 1.0, 0.0], half_ext),
-        CameraView::orthographic(
-            [c[0] + dist * 0.65, c[1] - dist * 0.65, c[2] + dist * 0.55],
-            c,
-            [0.0, 0.0, 1.0],
-            half_ext,
-        ),
+        ortho([c[0], c[1] - d, c[2]], z),
+        ortho([c[0], c[1] + d, c[2]], z),
+        ortho([c[0] - d, c[1], c[2]], z),
+        ortho([c[0] + d, c[1], c[2]], z),
+        ortho([c[0], c[1], c[2] + d], [0.0, 1.0, 0.0]),
+        ortho([c[0] + d * 0.65, c[1] - d * 0.65, c[2] + d * 0.55], z),
     ];
 
     let (canvas_w, canvas_h) = (TILE_SIZE * 3, TILE_SIZE * 2);
     let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
-    let mut iso_metrics = FrameMetrics::passing();
-
-    for (idx, cam) in views.iter().enumerate() {
-        let tile = SoftwareEvalBackend::render_view(objects, cam, TILE_SIZE, TILE_SIZE);
-        if idx == 5 {
-            iso_metrics = FrameMetrics::from_framebuffer(&tile, objects);
-        }
+    let tiles = render_tiles_parallel(objects, &views)?;
+    let iso_metrics = FrameMetrics::from_framebuffer(&tiles[5], objects);
+    for (idx, tile) in tiles.iter().enumerate() {
         blit_tile(
             &mut canvas,
             canvas_w,
-            &tile,
+            tile,
             (idx as u32 % 3) * TILE_SIZE,
             (idx as u32 / 3) * TILE_SIZE,
         );
@@ -161,10 +172,10 @@ pub fn render_hero_crops(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let (cols, rows) = match selected.len() {
-        1 => (1, 1),
-        2 => (2, 1),
-        _ => (2, 2),
+    let (cols, rows) = if selected.len() == 1 {
+        (1, 1)
+    } else {
+        (2, if selected.len() == 2 { 1 } else { 2 })
     };
     let (canvas_w, canvas_h) = (cols * TILE_SIZE, rows * TILE_SIZE);
     let mut canvas = vec![24u8; (canvas_w * canvas_h * 4) as usize];
@@ -172,20 +183,24 @@ pub fn render_hero_crops(
         px[3] = 255;
     }
 
-    for (idx, obj) in selected.iter().enumerate() {
-        let (c, r) = aabb_center_radius(obj.aabb[0], obj.aabb[1], 0.1);
-        let dist = r * 2.6;
-        let cam = CameraView::orthographic(
-            [c[0] + dist * 0.65, c[1] - dist * 0.65, c[2] + dist * 0.45],
-            c,
-            [0.0, 0.0, 1.0],
-            r * 1.15,
-        );
-        let tile = SoftwareEvalBackend::render_view(objects, &cam, TILE_SIZE, TILE_SIZE);
+    let views: Vec<CameraView> = selected
+        .iter()
+        .map(|obj| {
+            let (c, r) = aabb_center_radius(obj.aabb[0], obj.aabb[1], 0.1);
+            let d = r * 2.6;
+            CameraView::orthographic(
+                [c[0] + d * 0.65, c[1] - d * 0.65, c[2] + d * 0.45],
+                c,
+                [0.0, 0.0, 1.0],
+                r * 1.15,
+            )
+        })
+        .collect();
+    for (idx, tile) in render_tiles_parallel(objects, &views)?.iter().enumerate() {
         blit_tile(
             &mut canvas,
             canvas_w,
-            &tile,
+            tile,
             (idx as u32 % cols) * TILE_SIZE,
             (idx as u32 / cols) * TILE_SIZE,
         );
@@ -214,9 +229,9 @@ pub fn render_single(
     }
     let start = Instant::now();
     let (c, r) = scene_bounds(objects);
-    let dist = r * 3.1;
+    let d = r * 3.1;
     let cam = CameraView::perspective(
-        [c[0] + dist * 0.65, c[1] - dist * 0.65, c[2] + dist * 0.50],
+        [c[0] + d * 0.65, c[1] - d * 0.65, c[2] + d * 0.50],
         c,
         [0.0, 0.0, 1.0],
         45.0,

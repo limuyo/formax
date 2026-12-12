@@ -6,7 +6,7 @@ pub(crate) fn encode_ply(meshes: &[NamedMesh]) -> Vec<u8> {
     let total_verts: usize = meshes.iter().map(|m| m.mesh.positions.len()).sum();
     let total_faces: usize = meshes.iter().map(|m| m.mesh.indices.len() / 3).sum();
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(256 + total_verts * 64 + total_faces * 24);
     let _ = writeln!(out, "ply");
     let _ = writeln!(out, "format ascii 1.0");
     let _ = writeln!(out, "comment FormaX PLY export");

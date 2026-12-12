@@ -12,6 +12,7 @@ import atexit
 import base64
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -179,13 +180,20 @@ def _load_and_validate_glb(glb_b64: str | None, glb_path: str | None) -> bytes:
     return raw
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _parse_scale(value: Any) -> list[float]:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise WorkerError("scale must be a 3-element numeric list")
     try:
-        return [float(value[0]), float(value[1]), float(value[2])]
+        vals = [float(value[0]), float(value[1]), float(value[2])]
     except (TypeError, ValueError) as exc:
         raise WorkerError(f"invalid scale values: {exc}") from exc
+    if not all(math.isfinite(v) for v in vals):
+        raise WorkerError("scale values must be finite numbers")
+    return vals
 
 
 def _parse_layer_b_op(
@@ -241,6 +249,7 @@ class MockBackend:
 
     def apply_layer_b(self, tx_id: str | None, op: dict[str, Any]) -> dict[str, Any]:
         op_kind, handle, params, sg, nodes = _parse_layer_b_op(op)
+        parsed_scale = _parse_scale(params["scale"]) if (handle and op_kind != "delete" and "scale" in params) else None
         self._ensure_tx(tx_id)
         if op_kind == "delete":
             if handle:
@@ -250,8 +259,8 @@ class MockBackend:
         features = detect_tier2_features(sg, nodes)
         if handle:
             rec = self.objects.setdefault(handle, self._default_record(handle))
-            if "scale" in params:
-                rec["scale"] = _parse_scale(params["scale"])
+            if parsed_scale is not None:
+                rec["scale"] = parsed_scale
             if params.get("modifier") is not None:
                 rec["modifiers"].append(copy.deepcopy(params["modifier"]))
             for flag in ("non_manifold", "inverted_normals", "zero_area_faces"):
@@ -276,7 +285,7 @@ class MockBackend:
                 violations.append(_violation("missing_handle", h, f"handle '{h}' not found in worker scene"))
                 continue
             scale = rec.get("scale", [1.0, 1.0, 1.0])
-            if any(abs(float(c) - 1.0) > SCALE_EPS for c in scale):
+            if any(not math.isfinite(float(c)) or abs(float(c) - 1.0) > SCALE_EPS for c in scale):
                 violations.append(_violation("unapplied_scale", h, f"object '{h}' has unapplied scale {scale}"))
             if rec.get("non_manifold"):
                 violations.append(_violation("non_manifold", h, f"object '{h}' contains non-manifold edges"))
@@ -449,6 +458,7 @@ class BpyBackend:
 
     def apply_layer_b(self, tx_id: str | None, op: dict[str, Any]) -> dict[str, Any]:
         op_kind, handle, params, sg, nodes = _parse_layer_b_op(op)
+        parsed_scale = _parse_scale(params["scale"]) if (handle and op_kind != "delete" and "scale" in params) else None
         self._ensure_tx(tx_id)
         if op_kind == "delete":
             for obj in self._find_objects(handle):
@@ -458,8 +468,8 @@ class BpyBackend:
         features = detect_tier2_features(sg, nodes)
         if handle:
             obj = self._ensure_object(handle)
-            if "scale" in params:
-                obj.scale = tuple(_parse_scale(params["scale"]))
+            if parsed_scale is not None:
+                obj.scale = tuple(parsed_scale)
             if params.get("modifier") is not None:
                 mod_spec = params["modifier"]
                 mod_type = mod_spec.get("type", "BEVEL") if isinstance(mod_spec, dict) else str(mod_spec)
@@ -488,7 +498,7 @@ class BpyBackend:
                 continue
             for obj in objs:
                 scale = [float(obj.scale[0]), float(obj.scale[1]), float(obj.scale[2])]
-                if any(abs(c - 1.0) > SCALE_EPS for c in scale):
+                if any(not math.isfinite(c) or abs(c - 1.0) > SCALE_EPS for c in scale):
                     violations.append(_violation("unapplied_scale", h, f"object '{h}' has unapplied scale {scale}"))
                 if getattr(obj, "type", None) != "MESH" or obj.data is None:
                     continue
@@ -591,7 +601,7 @@ class WorkerServer:
         t0 = time.monotonic_ns()
         req_id: Any = None
         try:
-            decoded = json.loads(raw_frame.decode("utf-8"))
+            decoded = json.loads(raw_frame.decode("utf-8"), parse_constant=_reject_json_constant)
             if not isinstance(decoded, dict):
                 raise WorkerError("request frame must be a JSON object")
             req_id = decoded.get("id")

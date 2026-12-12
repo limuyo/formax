@@ -1,0 +1,451 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use formax_ir::MAX_SUMMARY_JSON_CHARS;
+use formax_mcp::schema::{
+    dump_tools_json, measure_tool_cost, validate_gemini_compat, IR_GUIDE_URI,
+};
+use formax_mcp::McpServer;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn rpc(server: &mut McpServer, req: Value) -> Value {
+    let raw = server
+        .handle_line(&req.to_string())
+        .expect("expected json-rpc response");
+    serde_json::from_str(&raw).expect("valid json-rpc response")
+}
+
+fn unique_tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("formax_mcp_test_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_mcp_protocol_lifecycle_and_resources() {
+    let mut server = McpServer::new();
+
+    let init = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "formax-mcp");
+
+    // notifications/initialized MUST produce no response
+    let notif = server
+        .handle_line(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string());
+    assert!(notif.is_none());
+
+    let ping = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+    );
+    assert_eq!(ping["result"], json!({}));
+
+    let tools = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    );
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "scene_apply",
+            "scene_inspect",
+            "scene_render",
+            "scene_export"
+        ]
+    );
+
+    let res_list = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}),
+    );
+    assert_eq!(res_list["result"]["resources"][0]["uri"], IR_GUIDE_URI);
+    assert_eq!(
+        res_list["result"]["resources"][0]["mimeType"],
+        "text/markdown"
+    );
+
+    let res_read = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": IR_GUIDE_URI}}),
+    );
+    let guide = res_read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(guide.contains("MixShader"));
+    assert!(guide.contains("Shader_1"));
+    assert!(guide.contains("manifest.json"));
+
+    let bad_uri = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "formax://missing"}}),
+    );
+    assert_eq!(bad_uri["error"]["code"], -32602);
+
+    let unknown = rpc(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "unknown/method"}),
+    );
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    // run_stdio roundtrip
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 10, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 11, "method": "resources/list"}),
+    );
+    let mut out = Vec::new();
+    server
+        .run_stdio(Cursor::new(input.as_bytes()), &mut out)
+        .unwrap();
+    let lines: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
+    assert_eq!(lines.len(), 2);
+}
+
+#[test]
+fn test_apply_inspect_render_readonly_and_tier2_advisory() {
+    let mut server = McpServer::new();
+    let out_dir = unique_tmp_dir("render");
+
+    // 1. Apply Layer A primitives
+    let apply_ok = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-001",
+                    "ops": [
+                        {"layer": "A", "handle": "pillar", "pipe": "cyl(r=0.3,h=1.2,seg=16) | translate(0,0,0.6)"},
+                        {"layer": "A", "handle": "crate", "pipe": "box(0.6,0.6,0.6) | translate(2.0,0,0.3)"}
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(apply_ok["result"]["isError"], false);
+    let apply_body: Value =
+        serde_json::from_str(apply_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(apply_body["status"], "committed");
+    assert_eq!(apply_body["rolled_back"], false);
+
+    // 2. Invalid pipe rolls back and sets isError = true
+    let apply_bad = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-002",
+                    "ops": [{"layer": "A", "handle": "bad", "pipe": "nonexistent_op(1)"}]
+                }
+            }
+        }),
+    );
+    assert_eq!(apply_bad["result"]["isError"], true);
+    assert_eq!(server.store().state().objects.len(), 2);
+
+    // 3. scene_inspect(mode="schema") returns guide, and summary_only <= 1200 chars
+    let schema_res = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "scene_inspect", "arguments": {"mode": "schema"}}
+        }),
+    );
+    assert_eq!(schema_res["result"]["isError"], false);
+    assert!(schema_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("NodeWrangler"));
+
+    let summary_res = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "scene_inspect", "arguments": {"mode": "summary", "summary_only": true}}
+        }),
+    );
+    let summary_txt = summary_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(summary_txt.len() <= MAX_SUMMARY_JSON_CHARS);
+    assert!(summary_txt.contains("pillar"));
+
+    // 4. scene_render single + image content (strictly read-only!)
+    let snap_before = server.store().snapshot();
+    let render_res = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "scene_render",
+                "arguments": {
+                    "mode": "single",
+                    "include_image_content": true,
+                    "output_dir": out_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        server.store().snapshot(),
+        snap_before,
+        "scene_render must be strictly read-only"
+    );
+    assert_eq!(render_res["result"]["isError"], false);
+    let content = render_res["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    let single_json: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(single_json["hero_crops_ms"], 0);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let png_bytes = BASE64.decode(content[1]["data"].as_str().unwrap()).unwrap();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 5. contact_6up & hero_crops
+    let c6 = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "scene_render",
+                "arguments": {
+                    "mode": "contact_6up",
+                    "include_image_content": false,
+                    "output_dir": out_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(c6["result"]["content"].as_array().unwrap().len(), 1);
+    let c6_json: Value =
+        serde_json::from_str(c6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(c6_json["hero_crops_ms"], 0);
+
+    let hc = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "scene_render",
+                "arguments": {
+                    "mode": "hero_crops",
+                    "focus_handles": ["pillar"],
+                    "include_image_content": false,
+                    "output_dir": out_dir.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(hc["result"]["isError"], false);
+    let hc_json: Value =
+        serde_json::from_str(hc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(hc_json["handles"], json!(["pillar"]));
+    assert!(
+        hc_json["hero_crops_ms"].is_u64(),
+        "hero_crops response must include numeric hero_crops_ms"
+    );
+
+    // 6. Promote pillar to Layer B with MixShader -> render oracle degrades to advisory!
+    let promo = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-003",
+                    "ops": [{
+                        "layer": "B",
+                        "handle": "pillar",
+                        "op": "assign_shader",
+                        "nodes": [
+                            {"id": "mix", "type": "MixShader", "inputs": {"Fac": 0.5}}
+                        ],
+                        "output": "mix"
+                    }]
+                }
+            }
+        }),
+    );
+    assert_eq!(promo["result"]["isError"], false);
+    let render_t2 = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {
+                "name": "scene_render",
+                "arguments": {"mode": "single", "include_image_content": false, "output_dir": out_dir.to_string_lossy()}
+            }
+        }),
+    );
+    let r_json: Value =
+        serde_json::from_str(render_t2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let adv = r_json["oracle"]["advisory"].as_array().unwrap();
+    assert!(adv
+        .iter()
+        .any(|v| v.as_str().unwrap().contains("deferred_mix_or_lightlink")));
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_scene_export_pass_degraded_and_fail_envelopes() {
+    let mut server = McpServer::new();
+    let out_dir = unique_tmp_dir("export");
+
+    // 1. Clean Tier-1 export -> status=pass, exit_code=0, isError=false
+    rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-e1",
+                    "ops": [{"layer": "A", "handle": "box1", "pipe": "box(1,1,1)"}]
+                }
+            }
+        }),
+    );
+    let glb_clean = out_dir.join("clean.glb");
+    let exp_ok = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "glb", "output_path": glb_clean.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_ok["result"]["isError"], false);
+    let exp_ok_json: Value =
+        serde_json::from_str(exp_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exp_ok_json["status"], "pass");
+    assert_eq!(exp_ok_json["exit_code"], 0);
+    let bytes = fs::read(&glb_clean).unwrap();
+    assert_eq!(&bytes[..4], b"glTF");
+
+    // 2. Invalid format -> status=fail, exit_code=1, isError=true
+    let exp_fail = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "fbx", "output_path": out_dir.join("bad.fbx").to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(exp_fail["result"]["isError"], true);
+    let exp_fail_json: Value =
+        serde_json::from_str(exp_fail["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exp_fail_json["status"], "fail");
+    assert_eq!(exp_fail_json["exit_code"], 1);
+
+    // 3. Add MixShader -> status=degraded, exit_code=3, AND isError=true!
+    rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "scene_apply",
+                "arguments": {
+                    "tx_id": "tx-e2",
+                    "ops": [{
+                        "layer": "B",
+                        "handle": "box1",
+                        "op": "assign_shader",
+                        "nodes": [{"id": "m", "type": "MixShader", "inputs": {}}],
+                        "output": "m"
+                    }]
+                }
+            }
+        }),
+    );
+    let glb_deg = out_dir.join("degraded.glb");
+    let exp_deg = rpc(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "scene_export",
+                "arguments": {"format": "glb", "output_path": glb_deg.to_string_lossy()}
+            }
+        }),
+    );
+    assert_eq!(
+        exp_deg["result"]["isError"], true,
+        "degraded export MUST set isError=true"
+    );
+    let exp_deg_json: Value =
+        serde_json::from_str(exp_deg["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exp_deg_json["status"], "degraded");
+    assert_eq!(exp_deg_json["exit_code"], 3);
+    assert_eq!(
+        exp_deg_json["degraded_reasons"],
+        json!(["MixShader_flattened_for_glb_export"])
+    );
+    assert_eq!(&fs::read(&glb_deg).unwrap()[..4], b"glTF");
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_schema_compat_token_cost_and_cli_modes() {
+    let compat = validate_gemini_compat();
+    assert!(compat.pass, "gemini compat failed: {:?}", compat.errors);
+    assert!(compat.deterministic);
+    assert_eq!(compat.tool_count, 4);
+
+    let cost = measure_tool_cost();
+    assert!(
+        cost.pass,
+        "token cost {} > {}",
+        cost.estimated_tokens, cost.budget
+    );
+    assert!(cost.estimated_tokens <= 650);
+
+    let bin = env!("CARGO_BIN_EXE_formax-mcp");
+
+    let dump1 = Command::new(bin).arg("--dump-tools").output().unwrap();
+    let dump2 = Command::new(bin).arg("--dump-tools").output().unwrap();
+    assert!(dump1.status.success());
+    assert_eq!(dump1.stdout, dump2.stdout);
+    assert_eq!(
+        String::from_utf8(dump1.stdout).unwrap().trim(),
+        dump_tools_json()
+    );
+
+    let c_out = Command::new(bin)
+        .args(["--schema-compat", "gemini"])
+        .output()
+        .unwrap();
+    assert!(c_out.status.success());
+    let c_val: Value = serde_json::from_slice(&c_out.stdout).unwrap();
+    assert_eq!(c_val["pass"], true);
+
+    let m_out = Command::new(bin)
+        .arg("--measure-tool-cost")
+        .output()
+        .unwrap();
+    assert!(m_out.status.success());
+    let m_val: Value = serde_json::from_slice(&m_out.stdout).unwrap();
+    assert_eq!(m_val["pass"], true);
+    assert!(m_val["estimated_tokens"].as_u64().unwrap() <= 650);
+}

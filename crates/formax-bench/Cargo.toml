@@ -1,0 +1,13 @@
+[package]
+name = "formax-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+formax-ir = { path = "../formax-ir" }
+formax-prim = { path = "../formax-prim" }
+formax-jolteon = { path = "../formax-jolteon" }
+formax-ipc = { path = "../formax-ipc" }

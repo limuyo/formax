@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""FormaX Week 1-3 RFC v4.0 CI Gate Runner (Python 3 stdlib only).
+"""FormaX Week 1-4 (v0.1.0) RFC v4.0 CI Gate Runner (Python 3 stdlib only).
 
-Runs all 7 release gates by default:
+Runs all 8 release gates by default:
   1. Per-Crate & Worker Production LOC Budget
   2. Zero-GPL Dependency Tree Blocker
   3. MCP Tool Token Cost (measure-tool-cost <= 650)
@@ -9,6 +9,7 @@ Runs all 7 release gates by default:
   5. Workspace Format, Unused Deps, Clippy & Tests (zero warnings)
   6. Week 2 Blender Worker Self-Check & Unit Tests
   7. Week 3 Visual Regression & Perf Profile (formax-bench --all)
+  8. Week 4 v0.1.0 Release Packaging & Checksums
 
 Exits 0 ONLY if all active gates pass.
 """
@@ -23,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -890,6 +892,162 @@ def gate_7_visual_regression_and_perf(
     )
 
 
+
+def gate_8_release_packaging(
+    workspace_root: Path, skip_build: bool = True
+) -> GateResult:
+    """Gate 8: Week 4 v0.1.0 Release Packaging & Checksums."""
+    gate_name = "Week 4 v0.1.0 Release Packaging & Checksums"
+    details: List[str] = []
+    failures: List[str] = []
+
+    release_script = workspace_root / "scripts" / "release_package.py"
+    if not release_script.is_file():
+        return GateResult(
+            "Gate 8",
+            gate_name,
+            "FAIL",
+            "Missing scripts/release_package.py",
+            [f"Expected release packaging script at {release_script}"],
+        )
+
+    # 1. Run Python unittest suite in scripts/
+    rc_ut, ut_out, ut_err = run_cmd(
+        [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"],
+        cwd=workspace_root,
+    )
+    combined = (ut_out + "\n" + ut_err).strip()
+    ut_summary = ""
+    for line in combined.splitlines():
+        if line.startswith("Ran "):
+            ut_summary = line.strip()
+    if rc_ut == 0:
+        details.append(f"unittest scripts: PASS ({ut_summary or 'OK'})")
+    else:
+        failures.append(f"unittest scripts (exit {rc_ut})")
+        details.append(f"unittest scripts: FAIL (exit {rc_ut})")
+        for line in combined.splitlines()[-12:]:
+            if line.strip():
+                details.append(f"  {line.rstrip()}")
+
+    # 2. Run release_package.py into a temporary directory and verify staged bundle
+    pkg_version = "?"
+    archive_sha_short = "?"
+    file_count: Optional[int] = None
+    with tempfile.TemporaryDirectory(prefix="formax-ci-gate8-") as tmpdir:
+        pkg_cmd = [
+            sys.executable,
+            str(release_script),
+            "--profile",
+            "debug",
+            "--out-dir",
+            tmpdir,
+            "--workspace-root",
+            str(workspace_root),
+        ]
+        if skip_build:
+            pkg_cmd.append("--skip-build")
+
+        rc_pkg, pkg_out, pkg_err = run_cmd(pkg_cmd, cwd=workspace_root)
+        payload: Optional[Dict[str, object]] = None
+        if pkg_out.strip():
+            try:
+                parsed = json.loads(pkg_out)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except json.JSONDecodeError as exc:
+                failures.append("release_package invalid JSON")
+                details.append(f"release_package.py: FAIL (invalid JSON: {exc})")
+
+        if rc_pkg != 0 or payload is None:
+            failures.append(f"release_package.py (exit {rc_pkg})")
+            details.append(f"release_package.py: FAIL (exit {rc_pkg})")
+            if pkg_err.strip() or pkg_out.strip():
+                details.append(f"  {(pkg_err or pkg_out).strip()[:400]}")
+        else:
+            pkg_pass = payload.get("pass") is True
+            smoke_ok = payload.get("smoke_ok") is True
+            pkg_version = str(payload.get("version", "?"))
+            archive_sha = str(payload.get("archive_sha256", ""))
+            archive_sha_short = archive_sha[:12] if archive_sha else "?"
+            fc = payload.get("file_count")
+            file_count = fc if isinstance(fc, int) else None
+            bundle_dir_raw = payload.get("bundle_dir")
+            archive_path_raw = payload.get("archive_path")
+
+            if pkg_pass and smoke_ok:
+                details.append(
+                    f"release_package.py: PASS (v{pkg_version}, files={file_count}, "
+                    f"smoke_ok={smoke_ok}, sha256={archive_sha_short})"
+                )
+            else:
+                failures.append("release_package contract mismatch")
+                details.append(
+                    f"release_package.py: FAIL (pass={pkg_pass!r}, smoke_ok={smoke_ok!r})"
+                )
+
+            staged_dir: Optional[Path] = None
+            if isinstance(bundle_dir_raw, str) and Path(bundle_dir_raw).is_dir():
+                staged_dir = Path(bundle_dir_raw)
+            elif isinstance(archive_path_raw, str):
+                candidate = Path(archive_path_raw).with_name(
+                    Path(archive_path_raw).name.removesuffix(".tar.gz")
+                )
+                if candidate.is_dir():
+                    staged_dir = candidate
+
+            if staged_dir is None:
+                failures.append("missing staged bundle dir")
+                details.append("--verify-bundle: FAIL (could not locate staged bundle directory)")
+            else:
+                rc_v, v_out, v_err = run_cmd(
+                    [
+                        sys.executable,
+                        str(release_script),
+                        "--verify-bundle",
+                        str(staged_dir),
+                    ],
+                    cwd=workspace_root,
+                )
+                v_ok = False
+                verified_files = 0
+                if v_out.strip():
+                    try:
+                        v_payload = json.loads(v_out)
+                        if isinstance(v_payload, dict):
+                            v_ok = v_payload.get("pass") is True
+                            vf = v_payload.get("verified_files")
+                            verified_files = vf if isinstance(vf, int) else 0
+                    except json.JSONDecodeError:
+                        v_ok = False
+                if rc_v == 0 and v_ok:
+                    details.append(
+                        f"--verify-bundle: PASS ({verified_files} files verified)"
+                    )
+                else:
+                    failures.append(f"--verify-bundle (exit {rc_v})")
+                    details.append(f"--verify-bundle: FAIL (exit {rc_v})")
+                    if v_err.strip() or v_out.strip():
+                        details.append(f"  {(v_err or v_out).strip()[:400]}")
+
+    if not failures:
+        return GateResult(
+            "Gate 8",
+            gate_name,
+            "PASS",
+            f"v{pkg_version} bundle+tar.gz verified ({file_count} files, sha256={archive_sha_short}), {ut_summary or 'unittest OK'}",
+            details,
+        )
+
+    return GateResult(
+        "Gate 8",
+        gate_name,
+        "FAIL",
+        f"Failed: {', '.join(failures)}",
+        details[-25:],
+    )
+
+
 def print_report(results: List[GateResult]) -> None:
     """Print a clean ASCII pass/fail summary table and per-gate details."""
     col_id = max(len(r.gate_id) for r in results)
@@ -903,7 +1061,7 @@ def print_report(results: List[GateResult]) -> None:
     )
     sep = "-" * len(header)
 
-    print("\nFormaX Week 1-3 RFC v4.0 CI Gate Report")
+    print("\nFormaX Week 1-4 (v0.1.0) RFC v4.0 CI Gate Report")
     print(sep)
     print(header)
     print(sep)
@@ -924,7 +1082,7 @@ def print_report(results: List[GateResult]) -> None:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run FormaX Week 1-3 RFC v4.0 CI gates (Gates 1-7)."
+        description="Run FormaX Week 1-4 (v0.1.0) RFC v4.0 CI gates (Gates 1-8)."
     )
     parser.add_argument(
         "--skip-mcp-bin",
@@ -935,6 +1093,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         "--skip-bench-bin",
         action="store_true",
         help="Skip Gate 7 that builds/runs the formax-bench binary.",
+    )
+    parser.add_argument(
+        "--skip-release-pkg",
+        action="store_true",
+        help="Skip Gate 8 that runs release packaging tests and checksum verification.",
     )
     parser.add_argument(
         "--workspace-root",
@@ -1034,6 +1197,23 @@ def main(argv: List[str]) -> int:
             )
         else:
             results.append(gate_7_visual_regression_and_perf(workspace_root, bench_bin))
+
+    # Gate 8: Week 4 v0.1.0 Release Packaging & Checksums
+    if args.skip_release_pkg:
+        results.append(
+            GateResult(
+                "Gate 8",
+                "Week 4 v0.1.0 Release Packaging & Checksums",
+                "SKIP",
+                "Skipped via --skip-release-pkg",
+                ["Skipped by CLI flag."],
+            )
+        )
+    else:
+        reuse_debug_bins = (not args.skip_mcp_bin) and (not args.skip_bench_bin)
+        results.append(
+            gate_8_release_packaging(workspace_root, skip_build=reuse_debug_bins)
+        )
 
     print_report(results)
 
